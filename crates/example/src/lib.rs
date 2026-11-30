@@ -15,6 +15,7 @@ use openvm_instructions::{
     LocalOpcode, SystemOpcode, VmOpcode,
 };
 use openvm_rv32f_circuit::Rv32FConfig;
+use openvm_rv32f_guest::RoundingMode;
 use openvm_rv32f_transpiler::FpOpcode;
 use openvm_stark_sdk::{
     openvm_stark_backend::p3_field::PrimeCharacteristicRing, p3_baby_bear::BabyBear,
@@ -218,21 +219,60 @@ fn fclass_s(rd: u32, rs1: u32) -> Instruction<F> {
     fp_unary(FpOpcode::FCLASS_S, rd, rs1)
 }
 
+/// fcvt.w.s (RTZ, the C cast).
 fn fcvt_w_s(rd: u32, rs1: u32) -> Instruction<F> {
     fp_unary(FpOpcode::FCVT_W_S, rd, rs1)
 }
 
+/// fcvt.wu.s (RTZ, the C cast).
 fn fcvt_wu_s(rd: u32, rs1: u32) -> Instruction<F> {
     fp_unary(FpOpcode::FCVT_WU_S, rd, rs1)
 }
 
+/// fcvt.s.w (RNE, the C cast).
 fn fcvt_s_w(rd: u32, rs1: u32) -> Instruction<F> {
     fp_unary(FpOpcode::FCVT_S_W, rd, rs1)
 }
 
+/// fcvt.s.wu (RNE, the C cast).
 fn fcvt_s_wu(rd: u32, rs1: u32) -> Instruction<F> {
     fp_unary(FpOpcode::FCVT_S_WU, rd, rs1)
 }
+
+/// `fcvt.w.s` / `fcvt.wu.s` under an explicit rounding mode.
+fn fcvt_f2i(rd: u32, rs1: u32, is_wu: bool, mode: RoundingMode) -> Instruction<F> {
+    fp_unary(FpOpcode::fcvt_f2i(mode, is_wu), rd, rs1)
+}
+
+/// `fcvt.s.w` / `fcvt.s.wu` under an explicit rounding mode.
+fn fcvt_i2f(rd: u32, rs1: u32, is_wu: bool, mode: RoundingMode) -> Instruction<F> {
+    fp_unary(FpOpcode::fcvt_i2f(mode, is_wu), rd, rs1)
+}
+
+const ALL_F2I: [(bool, RoundingMode); 10] = [
+    (false, RoundingMode::Rne),
+    (true, RoundingMode::Rne),
+    (false, RoundingMode::Rtz),
+    (true, RoundingMode::Rtz),
+    (false, RoundingMode::Rdn),
+    (true, RoundingMode::Rdn),
+    (false, RoundingMode::Rup),
+    (true, RoundingMode::Rup),
+    (false, RoundingMode::Rmm),
+    (true, RoundingMode::Rmm),
+];
+const ALL_I2F: [(bool, RoundingMode); 10] = [
+    (false, RoundingMode::Rne),
+    (true, RoundingMode::Rne),
+    (false, RoundingMode::Rtz),
+    (true, RoundingMode::Rtz),
+    (false, RoundingMode::Rdn),
+    (true, RoundingMode::Rdn),
+    (false, RoundingMode::Rup),
+    (true, RoundingMode::Rup),
+    (false, RoundingMode::Rmm),
+    (true, RoundingMode::Rmm),
+];
 
 fn fsqrt_s(rd: u32, rs1: u32) -> Instruction<F> {
     fp_unary(FpOpcode::FSQRT_S, rd, rs1)
@@ -994,6 +1034,121 @@ fn test_fcvt_roundtrip() {
 }
 
 // ════════════════════════════════════════════════════════════════════════════
+// FCVT rounding-mode execution tests: floor / ceil / ties-even / ties-away
+// for float -> int, and the directed / ties-away modes for int -> float.
+// ════════════════════════════════════════════════════════════════════════════
+
+#[test]
+fn test_fcvt_w_s_rounding_modes() {
+    let mut mem = SparseMemoryImage::new();
+    write_fp_reg(&mut mem, 1, 2.5);
+    write_fp_reg(&mut mem, 2, -2.5);
+    write_fp_reg(&mut mem, 3, 0.5);
+    write_fp_reg(&mut mem, 4, -0.5);
+    write_fp_reg(&mut mem, 5, 3.7);
+    write_fp_reg(&mut mem, 6, -3.7);
+
+    let state = run_program(
+        vec![
+            fcvt_f2i(10, 1, false, RoundingMode::Rdn),
+            fcvt_f2i(11, 1, false, RoundingMode::Rup),
+            fcvt_f2i(12, 1, false, RoundingMode::Rne),
+            fcvt_f2i(13, 1, false, RoundingMode::Rmm),
+            fcvt_f2i(14, 2, false, RoundingMode::Rdn),
+            fcvt_f2i(15, 2, false, RoundingMode::Rup),
+            fcvt_f2i(16, 3, false, RoundingMode::Rne),
+            fcvt_f2i(17, 3, false, RoundingMode::Rmm),
+            fcvt_f2i(18, 4, false, RoundingMode::Rdn),
+            fcvt_f2i(19, 4, false, RoundingMode::Rup),
+            fcvt_f2i(20, 5, false, RoundingMode::Rup),
+            fcvt_f2i(21, 6, false, RoundingMode::Rdn),
+            terminate(),
+        ],
+        mem,
+    );
+
+    let i = |r: u32| read_fp_reg_bits(&state, r) as i32;
+    assert_eq!(i(10), 2); // floor(2.5)
+    assert_eq!(i(11), 3); // ceil(2.5)
+    assert_eq!(i(12), 2); // rne(2.5) ties to even
+    assert_eq!(i(13), 3); // rmm(2.5) ties away
+    assert_eq!(i(14), -3); // floor(-2.5)
+    assert_eq!(i(15), -2); // ceil(-2.5)
+    assert_eq!(i(16), 0); // rne(0.5) = 0
+    assert_eq!(i(17), 1); // rmm(0.5) = 1
+    assert_eq!(i(18), -1); // floor(-0.5)
+    assert_eq!(i(19), 0); // ceil(-0.5)
+    assert_eq!(i(20), 4); // ceil(3.7)
+    assert_eq!(i(21), -4); // floor(-3.7)
+}
+
+#[test]
+fn test_fcvt_wu_s_rounding_modes() {
+    let mut mem = SparseMemoryImage::new();
+    write_fp_reg(&mut mem, 1, 0.5);
+    write_fp_reg(&mut mem, 2, -0.5);
+    write_fp_reg(&mut mem, 3, 3.7);
+    write_fp_reg_bits(&mut mem, 4, CANONICAL_NAN);
+
+    let state = run_program(
+        vec![
+            fcvt_f2i(10, 1, true, RoundingMode::Rup),
+            fcvt_f2i(11, 1, true, RoundingMode::Rne),
+            fcvt_f2i(12, 2, true, RoundingMode::Rdn), // floor(-0.5) = -1 -> 0
+            fcvt_f2i(13, 3, true, RoundingMode::Rup),
+            fcvt_f2i(14, 3, true, RoundingMode::Rdn),
+            fcvt_f2i(15, 4, true, RoundingMode::Rdn), // NaN -> u32::MAX in every mode
+            terminate(),
+        ],
+        mem,
+    );
+
+    assert_eq!(read_fp_reg_bits(&state, 10), 1);
+    assert_eq!(read_fp_reg_bits(&state, 11), 0);
+    assert_eq!(read_fp_reg_bits(&state, 12), 0);
+    assert_eq!(read_fp_reg_bits(&state, 13), 4);
+    assert_eq!(read_fp_reg_bits(&state, 14), 3);
+    assert_eq!(read_fp_reg_bits(&state, 15), u32::MAX);
+}
+
+#[test]
+fn test_fcvt_s_w_rounding_modes() {
+    let mut mem = SparseMemoryImage::new();
+    write_fp_reg_bits(&mut mem, 1, 0x0100_0001); // 2^24 + 1: tie
+    write_fp_reg_bits(&mut mem, 2, 0xFEFF_FFFF); // -(2^24 + 1): tie
+    write_fp_reg_bits(&mut mem, 3, 0x7FFF_FFFF); // i32::MAX
+    write_fp_reg_bits(&mut mem, 4, u32::MAX);
+
+    let state = run_program(
+        vec![
+            fcvt_i2f(10, 1, false, RoundingMode::Rne),
+            fcvt_i2f(11, 1, false, RoundingMode::Rmm),
+            fcvt_i2f(12, 1, false, RoundingMode::Rtz),
+            fcvt_i2f(13, 2, false, RoundingMode::Rdn),
+            fcvt_i2f(14, 2, false, RoundingMode::Rup),
+            fcvt_i2f(15, 3, false, RoundingMode::Rtz),
+            fcvt_i2f(16, 3, false, RoundingMode::Rup),
+            fcvt_i2f(17, 4, true, RoundingMode::Rdn),
+            fcvt_i2f(18, 4, true, RoundingMode::Rup),
+            fcvt_i2f(19, 4, true, RoundingMode::Rmm),
+            terminate(),
+        ],
+        mem,
+    );
+
+    assert_eq!(read_fp_reg(&state, 10), 16777216.0); // tie to even
+    assert_eq!(read_fp_reg(&state, 11), 16777218.0); // tie away
+    assert_eq!(read_fp_reg(&state, 12), 16777216.0);
+    assert_eq!(read_fp_reg(&state, 13), -16777218.0); // floor of -(2^24 + 1)
+    assert_eq!(read_fp_reg(&state, 14), -16777216.0); // ceil
+    assert_eq!(read_fp_reg(&state, 15), 2147483520.0); // trunc(i32::MAX)
+    assert_eq!(read_fp_reg(&state, 16), 2147483648.0);
+    assert_eq!(read_fp_reg(&state, 17), 4294967040.0); // floor(u32::MAX)
+    assert_eq!(read_fp_reg(&state, 18), 4294967296.0); // ceil -> 2^32
+    assert_eq!(read_fp_reg(&state, 19), 4294967296.0);
+}
+
+// ════════════════════════════════════════════════════════════════════════════
 // FMADD.S / FMSUB.S / FNMSUB.S / FNMADD.S execution tests
 // ════════════════════════════════════════════════════════════════════════════
 
@@ -1566,8 +1721,34 @@ mod fuzz_tests {
                     fcvt_wu_s(rd, rs1)
                 }
             },
-            |a, i| fcvt_f2i_result(a, i % 2 == 1),
+            |a, i| fcvt_f2i_result(a, i % 2 == 1, RoundingMode::Rtz),
         );
+    }
+
+    /// Every float -> int opcode (mode x w/wu) against the native reference.
+    #[test]
+    fn fuzz_exec_fcvt_f2i_all_modes() {
+        let mut rng = XorShift64::new(0xA11C_E014);
+        let mut cases: Vec<u32> = (0..240).map(|_| rand_bits(&mut rng)).collect();
+        // Ties, |x| < 1 classes, in-range boundaries of .w / .wu.
+        cases.extend([
+            0x3F000000, 0xBF000000, 0x3FC00000, 0xC0200000, 0x40600000, 0xC0600000, 0x3EFFFFFF,
+            0xBF000001, 0x3F800001, 0xBF7FFFFF, 0x80000001, 0x000116C2, 0x4A800001, 0xCAFFFFFF,
+            0x4EFFFFFF, 0xCEFFFFFF, 0x4F000000, 0xCF000000, 0x4F7FFFFF, 0x4F800000, 0xCF000001,
+        ]);
+        for chunk in cases.chunks(30) {
+            let (instrs, mem) = build_unary_chunk(chunk, &mut |rd, rs1, i| {
+                let (is_wu, mode) = ALL_F2I[i % ALL_F2I.len()];
+                fcvt_f2i(rd, rs1, is_wu, mode)
+            });
+            let state = run_program(instrs, mem);
+            for (i, &a) in chunk.iter().enumerate() {
+                let (is_wu, mode) = ALL_F2I[i % ALL_F2I.len()];
+                let got = read_fp_reg_bits(&state, i as u32 + 1);
+                let want = fcvt_f2i_result(a, is_wu, mode);
+                assert_eq!(got, want, "case {i}: a={a:#010x} wu={is_wu} {mode:?}");
+            }
+        }
     }
 
     /// Builds one program of ternary FP ops (inputs in regs 1..30, rd aliases
@@ -1664,8 +1845,32 @@ mod fuzz_tests {
                     fcvt_s_wu(rd, rs1)
                 }
             },
-            |a, i| fcvt_i2f_result(a, i % 2 == 1),
+            |a, i| fcvt_i2f_result(a, i % 2 == 1, RoundingMode::Rne),
         );
+    }
+
+    /// Every int -> float opcode (mode x w/wu) against the native reference.
+    #[test]
+    fn fuzz_exec_fcvt_i2f_all_modes() {
+        let mut rng = XorShift64::new(0xA11C_E015);
+        let mut cases: Vec<u32> = (0..240).map(|_| rand_bits(&mut rng)).collect();
+        cases.extend([
+            0x01000001, 0x01000003, 0x01000002, 0xFEFFFFFF, 0x7FFFFFFF, 0x80000000, 0x80000001,
+            0xFFFFFFFF, 0xFFFFFF00, 0x00800001, 0x80000080, 0x80000081,
+        ]);
+        for chunk in cases.chunks(30) {
+            let (instrs, mem) = build_unary_chunk(chunk, &mut |rd, rs1, i| {
+                let (is_wu, mode) = ALL_I2F[i % ALL_I2F.len()];
+                fcvt_i2f(rd, rs1, is_wu, mode)
+            });
+            let state = run_program(instrs, mem);
+            for (i, &a) in chunk.iter().enumerate() {
+                let (is_wu, mode) = ALL_I2F[i % ALL_I2F.len()];
+                let got = read_fp_reg_bits(&state, i as u32 + 1);
+                let want = fcvt_i2f_result(a, is_wu, mode);
+                assert_eq!(got, want, "case {i}: a={a:#010x} wu={is_wu} {mode:?}");
+            }
+        }
     }
 
     #[test]
@@ -1832,6 +2037,67 @@ mod fuzz_tests {
             }
         });
         prove_chunk(instrs, mem);
+    }
+
+    /// Prove one chunk per (mode, w/wu) float -> int opcode over ties, the
+    /// |x| < 1 classes and the range boundaries.
+    #[cfg(feature = "proving")]
+    #[test]
+    fn fuzz_prove_fcvt_f2i_all_modes() {
+        let cases: Vec<u32> = vec![
+            2.5f32.to_bits(),
+            (-2.5f32).to_bits(),
+            3.5f32.to_bits(),
+            (-3.5f32).to_bits(),
+            0.5f32.to_bits(),
+            (-0.5f32).to_bits(),
+            0x3F000001, // 0.5 + ulp
+            0xBF000001,
+            0x3EFFFFFF, // 0.5 - ulp
+            0xBF7FFFFF, // -(1 - ulp)
+            0x000116C2, // subnormal
+            0x80000001, // -min subnormal
+            0x80000000, // -0
+            0x4A800001, // 2^22 + 0.5 (tie, even truncation)
+            0xCAFFFFFF, // -(2^23 - 0.75)
+            0x4EFFFFFF, // 2^31 - 128 (.w in range)
+            0xCEFFFFFF, // -(2^31 - 128) (.w in range, negative)
+            0x4F7FFFFF, // 2^32 - 256 (.wu in range, shift = 0... shift = 0)
+            0x4F000000, // 2^31 (.w saturates, .wu in range)
+            0xCF000001, // -(2^31 + 256)
+        ];
+        for (is_wu, mode) in ALL_F2I {
+            let (instrs, mem) =
+                build_unary_chunk(&cases, &mut |rd, rs1, _| fcvt_f2i(rd, rs1, is_wu, mode));
+            prove_chunk(instrs, mem);
+        }
+    }
+
+    /// Prove one chunk per (mode, w/wu) int -> float opcode over ties, exact
+    /// values, sign boundaries and the carry-into-exponent path.
+    #[cfg(feature = "proving")]
+    #[test]
+    fn fuzz_prove_fcvt_i2f_all_modes() {
+        let cases: Vec<u32> = vec![
+            0, 1, 0x01000001, // 2^24 + 1 (tie)
+            0x01000003, // 2^24 + 3
+            0x01000002, // exact
+            0xFEFFFFFF, // -(2^24 + 1) (tie)
+            0x7FFFFFFF, // i32::MAX
+            0x80000000, // i32::MIN
+            0x80000001, // i32::MIN + 1 / 2^31 + 1
+            0x80000080, // 2^31 + 128 (tie as u32)
+            0x80000081, // 2^31 + 129
+            0xFFFFFFFF, // u32::MAX
+            0xFFFFFF00, // exact as u32
+            0x00800001, // 2^23 + 1 (exact)
+            0xC0000000, // large negative
+        ];
+        for (is_wu, mode) in ALL_I2F {
+            let (instrs, mem) =
+                build_unary_chunk(&cases, &mut |rd, rs1, _| fcvt_i2f(rd, rs1, is_wu, mode));
+            prove_chunk(instrs, mem);
+        }
     }
 
     #[cfg(feature = "proving")]
@@ -2877,6 +3143,108 @@ mod bite_checks {
             42,
             "FcvtI2FCoreAir",
             fcvt_s_w,
+        );
+    }
+
+    /// fcvt.w.s rdn of 2.5: honest `round_up` is 0 (floor); force it to 1.
+    #[test]
+    fn bite_fcvt_f2i_round_up_floor() {
+        let mut mem = SparseMemoryImage::new();
+        write_fp_reg_bits(&mut mem, 1, 2.5f32.to_bits());
+        let col = core_col::<Rv32FpUnaryAdapterCols<u8>, FcvtF2ICoreCols<F>>("round_up");
+        bite_check(
+            vec![fcvt_f2i(5, 1, false, RoundingMode::Rdn), terminate()],
+            mem,
+            "FcvtF2ICoreAir",
+            0,
+            col,
+            1,
+        );
+    }
+
+    /// fcvt.w.s rne of 2.5: honest `lsb` is 0 (truncation 2 is even); force 1
+    /// (would make the tie round up to 3).
+    #[test]
+    fn bite_fcvt_f2i_lsb_tie_break() {
+        let mut mem = SparseMemoryImage::new();
+        write_fp_reg_bits(&mut mem, 1, 2.5f32.to_bits());
+        let col = core_col::<Rv32FpUnaryAdapterCols<u8>, FcvtF2ICoreCols<F>>("lsb");
+        bite_check(
+            vec![fcvt_f2i(5, 1, false, RoundingMode::Rne), terminate()],
+            mem,
+            "FcvtF2ICoreAir",
+            0,
+            col,
+            1,
+        );
+    }
+
+    /// fcvt.w.s rmm of 0.5 (|x| < 1 path: the shift gadget is disabled, the
+    /// fraction is classified from exponent/mantissa): honest `sticky` is 0;
+    /// force 1.
+    #[test]
+    fn bite_fcvt_f2i_small_sticky() {
+        let mut mem = SparseMemoryImage::new();
+        write_fp_reg_bits(&mut mem, 1, 0.5f32.to_bits());
+        let col = core_col::<Rv32FpUnaryAdapterCols<u8>, FcvtF2ICoreCols<F>>("shrn__sticky");
+        bite_check(
+            vec![fcvt_f2i(5, 1, false, RoundingMode::Rmm), terminate()],
+            mem,
+            "FcvtF2ICoreAir",
+            0,
+            col,
+            1,
+        );
+    }
+
+    /// A mode flag must be pinned to the opcode: on an `rdn` row, force
+    /// `rne_flag` to 1.
+    #[test]
+    fn bite_fcvt_f2i_mode_flag() {
+        let mut mem = SparseMemoryImage::new();
+        write_fp_reg_bits(&mut mem, 1, 2.5f32.to_bits());
+        let col = core_col::<Rv32FpUnaryAdapterCols<u8>, FcvtF2ICoreCols<F>>("rne_flag");
+        bite_check(
+            vec![fcvt_f2i(5, 1, false, RoundingMode::Rdn), terminate()],
+            mem,
+            "FcvtF2ICoreAir",
+            0,
+            col,
+            1,
+        );
+    }
+
+    /// fcvt.s.wu rup of u32::MAX: honest `round_up` is 1 (carry into the
+    /// exponent); force 0.
+    #[test]
+    fn bite_fcvt_i2f_round_up_ceil() {
+        let mut mem = SparseMemoryImage::new();
+        write_fp_reg_bits(&mut mem, 1, u32::MAX);
+        let col = core_col::<Rv32FpUnaryAdapterCols<u8>, FcvtI2FCoreCols<F>>("round_up");
+        bite_check(
+            vec![fcvt_i2f(5, 1, true, RoundingMode::Rup), terminate()],
+            mem,
+            "FcvtI2FCoreAir",
+            0,
+            col,
+            0,
+        );
+    }
+
+    /// A mode flag must be pinned to the opcode: on a `rup` row, force
+    /// `rtz_flag` to 1.
+    #[test]
+    fn bite_fcvt_i2f_mode_flag() {
+        let mut mem = SparseMemoryImage::new();
+        write_fp_reg_bits(&mut mem, 1, u32::MAX);
+        let col = core_col::<Rv32FpUnaryAdapterCols<u8>, FcvtI2FCoreCols<F>>("rtz_flag");
+        bite_check(
+            vec![fcvt_i2f(5, 1, true, RoundingMode::Rup), terminate()],
+            mem,
+            "FcvtI2FCoreAir",
+            0,
+            col,
+            1,
         );
     }
 

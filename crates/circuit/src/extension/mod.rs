@@ -181,10 +181,7 @@ impl<F: PrimeField32> VmExecutionExtension<F> for Rv32F {
         );
         inventory.add_executor(
             fcvt_f2i,
-            [
-                FpOpcode::FCVT_W_S.global_opcode(),
-                FpOpcode::FCVT_WU_S.global_opcode(),
-            ],
+            FpOpcode::all_fcvt_f2i().map(|op| op.global_opcode()),
         )?;
 
         let adapter_exec = Rv32FpUnaryAdapterExecutor::new(RV32_REGISTER_AS, self.fp_register_as);
@@ -196,10 +193,7 @@ impl<F: PrimeField32> VmExecutionExtension<F> for Rv32F {
         );
         inventory.add_executor(
             fcvt_i2f,
-            [
-                FpOpcode::FCVT_S_W.global_opcode(),
-                FpOpcode::FCVT_S_WU.global_opcode(),
-            ],
+            FpOpcode::all_fcvt_i2f().map(|op| op.global_opcode()),
         )?;
 
         let adapter_exec = Rv32Fp3AdapterExecutor::new(self.fp_register_as);

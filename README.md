@@ -15,9 +15,34 @@ IEEE-754 result under a fixed config subset. A malicious prover cannot pick an
 unconstrained witness column or input class to forge a result within that
 subset.
 
-**Scope.** Arith / FMA / `fsqrt` / `fcvt.s.w[u]` use RNE (`DYN` as RNE; no FCSR).
-`fcvt.w[u].s` is RTZ-only. No accrued exception flags. Zfinx (AS1) or
-F-extension (AS5). The transpiler rejects other rounding modes.
+**Scope.** Arith / FMA / `fsqrt` use RNE (`DYN` as RNE; no FCSR).
+**All five static rounding modes (RNE / RTZ / RDN / RUP / RMM) are implemented
+for `fcvt.w[u].s` and `fcvt.s.w[u]`**, one opcode per (mode, `w`/`wu`);
+`DYN` is transpiled as RNE (no FCSR, and the psABI fixes `frm = RNE` at every
+call boundary). NaN converts to the destination's maximum value and
+out-of-range results clip to the nearest value, per the ISA manual's
+"Domains of float-to-integer conversions" table. No accrued exception flags.
+Zfinx (AS1) or F-extension (AS5). The transpiler rejects the reserved `rm`
+encodings and the non-RNE arithmetic modes, and logs every instruction it
+turns into UNIMP (a bare exit code 2 is otherwise undebuggable).
+
+#### Float → int rounding (`fcvt_f2i`)
+
+With `t = trunc(|x|)`, the chip reuses the shift gadget's lost-bit
+`guard`/`sticky` (`guard` = fraction ≥ ½, `sticky` = fraction ∉ {0, ½}) and the
+truncation's `lsb`: `round_up = rne·guard·(sticky ∨ lsb) + rmm·guard +
+(rdn·sign + rup·(1 − sign))·inexact`, so `|result| = t + round_up`. For
+`|x| < 1` (where the shift does not run) the same bits are classified from
+exponent/mantissa (`exp == 126` ⇒ `guard`; exactly ½ ⇔ `exp == 126 ∧ mant == 0`).
+Rounding never pushes an in-range `f32` out of range (every `f32` with
+`|x| ≥ 2^23` is an integer), so the saturation classes are mode-independent.
+
+#### Int → float rounding (`fcvt_i2f`)
+
+The same decision table applied to the discarded significand bits, with
+`rdn`/`rup` acting on the *value* (a negative `.w` input rounds its magnitude
+the other way) and the existing carry chain absorbing a mantissa overflow into
+the exponent (`u32::MAX` with `rup` → 2^32).
 
 ### Architecture
 

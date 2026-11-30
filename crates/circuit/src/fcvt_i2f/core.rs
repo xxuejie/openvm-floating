@@ -10,6 +10,7 @@ use openvm_circuit_primitives::{
 };
 use openvm_circuit_primitives_derive::AlignedBorrow;
 use openvm_instructions::{instruction::Instruction, program::DEFAULT_PC_STEP, LocalOpcode};
+use openvm_rv32f_guest::RoundingMode;
 use openvm_rv32f_transpiler::FpOpcode;
 use openvm_stark_backend::{
     interaction::InteractionBuilder,
@@ -20,16 +21,62 @@ use openvm_stark_backend::{
 
 use crate::fp_shift::{run_shrn, run_shrn_round, ShrnCols, ShrnGadget, SHLIMB_BITS};
 
-/// IEEE 754 / RISC-V FCVT.S.W: convert i32 to f32 with RNE rounding.
-#[inline(always)]
-pub fn fcvt_s_w(x: u32) -> u32 {
-    ((x as i32) as f32).to_bits()
+/// IEEE 754 / RISC-V FCVT.S.W: convert i32 to f32 under `mode` (C casts use RNE).
+pub fn fcvt_s_w(x: u32, mode: RoundingMode) -> u32 {
+    fcvt_i2f_result(x, false, mode)
 }
 
-/// IEEE 754 / RISC-V FCVT.S.WU: convert u32 to f32 with RNE rounding.
-#[inline(always)]
-pub fn fcvt_s_wu(x: u32) -> u32 {
-    (x as f32).to_bits()
+/// IEEE 754 / RISC-V FCVT.S.WU: convert u32 to f32 under `mode`.
+pub fn fcvt_s_wu(x: u32, mode: RoundingMode) -> u32 {
+    fcvt_i2f_result(x, true, mode)
+}
+
+/// Reference semantics of `fcvt.s.w` (`is_wu = false`) / `fcvt.s.wu`
+/// (`is_wu = true`) under the static rounding mode `mode`.
+///
+/// Every i32/u32 is exactly representable in `f64`, so the exact value and
+/// its two bracketing f32 neighbours can be compared exactly. The RNE result
+/// (Rust's `as f32`) is one of the two neighbours; a directed mode picks the
+/// neighbour on its side, and RMM differs from RNE only at an exact tie.
+pub fn fcvt_i2f_result(x: u32, is_wu: bool, mode: RoundingMode) -> u32 {
+    let v: f64 = if is_wu { x as f64 } else { (x as i32) as f64 };
+    let rne = (v as f32).to_bits();
+    if mode == RoundingMode::Rne || f32::from_bits(rne) as f64 == v {
+        return rne; // exact, or already the nearest-even value
+    }
+    let r = f32::from_bits(rne);
+    // v lies strictly between two adjacent f32 values lo < v < hi.
+    let (lo, hi) = if (r as f64) < v {
+        (r, r.next_up())
+    } else {
+        (r.next_down(), r)
+    };
+    let bits = match mode {
+        RoundingMode::Rtz => {
+            if v > 0.0 {
+                lo
+            } else {
+                hi
+            }
+        }
+        RoundingMode::Rdn => lo,
+        RoundingMode::Rup => hi,
+        RoundingMode::Rmm => {
+            let mid = (lo as f64 + hi as f64) / 2.0;
+            if v == mid {
+                // tie: away from zero
+                if v > 0.0 {
+                    hi
+                } else {
+                    lo
+                }
+            } else {
+                r
+            }
+        }
+        RoundingMode::Rne => unreachable!("handled above"),
+    };
+    bits.to_bits()
 }
 
 #[repr(C)]
@@ -58,7 +105,14 @@ pub struct FcvtI2FCoreCols<T> {
     pub ws_flag: T,
     pub wu_flag: T,
 
-    // === Conversion (magnitude normalize + RNE round) ===
+    // === Rounding mode (one-hot when valid; rne_flag is the plain FCVT_S_W[U]) ===
+    pub rne_flag: T,
+    pub rtz_flag: T,
+    pub rdn_flag: T,
+    pub rup_flag: T,
+    pub rmm_flag: T,
+
+    // === Conversion (magnitude normalize + round) ===
     pub mag: [T; 4],          // |integer| bytes (.w neg ⇒ two's complement of a)
     pub neg_carry: [T; 4],    // two's-complement borrow chain for the magnitude
     pub s_convert: T,         // !a_is_zero (the normalize/round path runs)
@@ -66,12 +120,14 @@ pub struct FcvtI2FCoreCols<T> {
     pub shrn: ShrnCols<T, 7>, // sig = (mag << 24) >> shift, with guard/sticky
     pub y0_high7: T,          // shrn.y[0] >> 1
     pub lsb: T,               // bit 0 of shrn.y[0] (mantissa LSB for RNE tie)
-    pub round_up: T,
-    pub rc0: T,     // rounding carry out of mantissa byte 0
-    pub rc1: T,     // rounding carry out of mantissa byte 1
-    pub rc2: T,     // rounding carry into the implicit bit (exponent)
-    pub rc2_rem: T, // rounded top 7 mantissa bits
-    pub y2_lo7: T,  // shrn.y[2] - 128 (implicit-bit anchor, 7 bits)
+    pub inexact: T,           // discarded bits != 0 (guard || sticky)
+    pub rne_round: T,         // RNE decision on the discarded bits: guard && (sticky || lsb)
+    pub round_up: T,          // round the magnitude away from zero by one ULP
+    pub rc0: T,               // rounding carry out of mantissa byte 0
+    pub rc1: T,               // rounding carry out of mantissa byte 1
+    pub rc2: T,               // rounding carry into the implicit bit (exponent)
+    pub rc2_rem: T,           // rounded top 7 mantissa bits
+    pub y2_lo7: T,            // shrn.y[2] - 128 (implicit-bit anchor, 7 bits)
 
     pub result: [T; 4],
     pub is_valid: T,
@@ -123,11 +179,23 @@ where
         builder.assert_bool(cols.r_is_zero);
         builder.assert_bool(cols.ws_flag);
         builder.assert_bool(cols.wu_flag);
+        for m in [
+            cols.rne_flag,
+            cols.rtz_flag,
+            cols.rdn_flag,
+            cols.rup_flag,
+            cols.rmm_flag,
+        ] {
+            builder.assert_bool(m);
+        }
 
-        // Exactly one opcode flag when valid
+        // Exactly one opcode flag of each group when valid
         builder
             .when(cols.is_valid)
             .assert_one(cols.ws_flag + cols.wu_flag);
+        builder.when(cols.is_valid).assert_one(
+            cols.rne_flag + cols.rtz_flag + cols.rdn_flag + cols.rup_flag + cols.rmm_flag,
+        );
 
         // ── Input decomposition ──────────────────────────────────────────
         builder.assert_eq(cols.a[3], cols.a_hi + cols.a_sign * f128);
@@ -187,8 +255,15 @@ where
                 .eval(builder, cols.is_valid.into());
         }
 
+        // opcode = FCVT_S_W + wu + 2 * (mode index), mode order RNE, RTZ, RDN, RUP, RMM.
+        let i2f = cols.ws_flag + cols.wu_flag;
+        let mode_idx = cols.rtz_flag
+            + AB::Expr::from(f2) * cols.rdn_flag
+            + AB::Expr::from_usize(3) * cols.rup_flag
+            + AB::Expr::from_usize(4) * cols.rmm_flag;
         let expected_opcode = cols.ws_flag * AB::F::from_u32(FpOpcode::FCVT_S_W as u32)
             + cols.wu_flag * AB::F::from_u32(FpOpcode::FCVT_S_WU as u32)
+            + i2f * AB::Expr::from(f2) * mode_idx
             + AB::F::from_usize(self.offset);
 
         AdapterAirContext {
@@ -289,8 +364,10 @@ impl FcvtI2FCoreAir {
         // Implicit bit at position 23 (forces shift small enough): shrn.y[2] >= 128,
         // i.e. (shrn.y[2] - 128) is a 7-bit value used in the carry chain below.
 
-        // ── RNE rounding ────────────────────────────────────────────────
-        // lsb = bit 0 of shrn.y[0] (mantissa LSB); guard/sticky from the gadget.
+        // ── Rounding decision ───────────────────────────────────────────
+        // lsb = bit 0 of shrn.y[0] (mantissa LSB); guard/sticky from the gadget
+        // describe the discarded bits, i.e. the excess of |value| over the
+        // truncated significand (times 2^(shift - 8)).
         builder
             .when(s)
             .assert_eq(cols.shrn.y[0], cols.y0_high7 * f2 + cols.lsb);
@@ -298,12 +375,31 @@ impl FcvtI2FCoreAir {
         self.range_bus
             .range_check(cols.y0_high7.into(), 7)
             .eval(builder, s);
-        let sticky_or_lsb = cols.shrn.sticky + cols.lsb - cols.shrn.sticky * cols.lsb;
         builder.assert_bool(cols.shrn.guard);
         builder.assert_bool(cols.shrn.sticky);
+        // The decision is split over intermediate booleans to keep every
+        // constraint within the STARK max degree of 4:
+        //   inexact   = guard || sticky                   (deg 3 under `s`)
+        //   rne_round = guard && (sticky || lsb)         (deg 4 under `s`)
+        //   round_up  = rne * rne_round + rmm * guard
+        //               + (rdn * r_sign + rup * (1 - r_sign)) * inexact (deg 4 under `s`)
+        // RDN / RUP act on the *value*: for a negative result (r_sign) the
+        // magnitude rounds the other way.
+        builder.when(s).assert_eq(
+            cols.inexact,
+            cols.shrn.guard + cols.shrn.sticky - cols.shrn.guard * cols.shrn.sticky,
+        );
+        builder.assert_bool(cols.inexact);
+        let sticky_or_lsb = cols.shrn.sticky + cols.lsb - cols.shrn.sticky * cols.lsb;
         builder
             .when(s)
-            .assert_eq(cols.round_up, cols.shrn.guard * sticky_or_lsb);
+            .assert_eq(cols.rne_round, cols.shrn.guard * sticky_or_lsb);
+        builder.assert_bool(cols.rne_round);
+        let round_up = cols.rne_flag * cols.rne_round
+            + cols.rmm_flag * cols.shrn.guard
+            + cols.rdn_flag * cols.r_sign * cols.inexact
+            + cols.rup_flag * (one.clone() - cols.r_sign) * cols.inexact;
+        builder.when(s).assert_eq(cols.round_up, round_up);
         builder.assert_bool(cols.round_up);
 
         // ── Output reconstruction ───────────────────────────────────────
@@ -374,22 +470,9 @@ pub struct FcvtI2FExecutor<A> {
     pub write_as: u32,
 }
 
-pub(crate) fn opcode_is_wu(opcode: FpOpcode) -> Option<bool> {
-    match opcode {
-        FpOpcode::FCVT_S_W => Some(false),
-        FpOpcode::FCVT_S_WU => Some(true),
-        _ => None,
-    }
-}
-
-/// Result of fcvt.s.w (is_wu = false) or fcvt.s.wu (is_wu = true).
-#[inline(always)]
-pub fn fcvt_i2f_result(x: u32, is_wu: bool) -> u32 {
-    if is_wu {
-        fcvt_s_wu(x)
-    } else {
-        fcvt_s_w(x)
-    }
+/// `(is_wu, mode)` of an `fcvt.s.w[u]` opcode.
+pub(crate) fn opcode_info(opcode: FpOpcode) -> Option<(bool, RoundingMode)> {
+    opcode.as_fcvt_i2f()
 }
 
 impl<A, F, RA> PreflightExecutor<F, RA> for FcvtI2FExecutor<A>
@@ -423,8 +506,12 @@ where
         core_record.a = a;
         core_record.opcode = local as u8;
 
-        let is_wu = opcode_is_wu(FpOpcode::from_usize(local)).unwrap();
-        let result = fcvt_i2f_result(u32::from_le_bytes(a), is_wu);
+        let (is_wu, mode) =
+            opcode_info(FpOpcode::from_usize(local)).ok_or(ExecutionError::Fail {
+                pc: *state.pc,
+                msg: "fcvt_i2f: opcode is not an fcvt.s.w[u] opcode",
+            })?;
+        let result = fcvt_i2f_result(u32::from_le_bytes(a), is_wu, mode);
         self.adapter.write(
             state.memory,
             instruction,
@@ -465,9 +552,8 @@ where
         let record: &FcvtI2FCoreRecord = unsafe { get_record_from_slice(&mut core_row, ()) };
         let core_row: &mut FcvtI2FCoreCols<F> = core_row.borrow_mut();
         let a_bits = u32::from_le_bytes(record.a);
-        let opcode = FpOpcode::from_usize(record.opcode as usize);
-        let is_wu = opcode_is_wu(opcode).unwrap();
-        fill_fcvt_i2f_witness(core_row, a_bits, is_wu, &self.range_checker);
+        let (is_wu, mode) = opcode_info(FpOpcode::from_usize(record.opcode as usize)).unwrap();
+        fill_fcvt_i2f_witness(core_row, a_bits, is_wu, mode, &self.range_checker);
     }
 }
 
@@ -477,9 +563,10 @@ fn fill_fcvt_i2f_witness<F: PrimeField32>(
     core_row: &mut FcvtI2FCoreCols<F>,
     a_bits: u32,
     is_wu: bool,
+    mode: RoundingMode,
     range_checker: &SharedVariableRangeCheckerChip,
 ) {
-    let result = fcvt_i2f_result(a_bits, is_wu);
+    let result = fcvt_i2f_result(a_bits, is_wu, mode);
 
     let r_sign = (result >> 31) & 1;
     let r_exp = (result >> 23) & 0xFF;
@@ -532,6 +619,11 @@ fn fill_fcvt_i2f_witness<F: PrimeField32>(
 
     core_row.ws_flag = F::from_bool(!is_wu);
     core_row.wu_flag = F::from_bool(is_wu);
+    core_row.rne_flag = F::from_bool(mode == RoundingMode::Rne);
+    core_row.rtz_flag = F::from_bool(mode == RoundingMode::Rtz);
+    core_row.rdn_flag = F::from_bool(mode == RoundingMode::Rdn);
+    core_row.rup_flag = F::from_bool(mode == RoundingMode::Rup);
+    core_row.rmm_flag = F::from_bool(mode == RoundingMode::Rmm);
 
     // ── Conversion witness ───────────────────────────────────────────
     let s_convert = a_bits != 0;
@@ -583,9 +675,20 @@ fn fill_fcvt_i2f_witness<F: PrimeField32>(
         core_row.y0_high7 = F::from_u32(y0 >> 1);
         core_row.lsb = F::from_u32(y0 & 1);
         range_checker.add_count(y0 >> 1, 7);
-        let guard = core_row.shrn.guard.as_canonical_u32();
+        let guard = core_row.shrn.guard.as_canonical_u32() == 1;
         let sticky = core_row.shrn.sticky.as_canonical_u32() != 0;
-        let round_up = guard == 1 && (sticky || (y0 & 1) == 1);
+        let inexact = guard || sticky;
+        let rne_round = guard && (sticky || (y0 & 1) == 1);
+        let round_up = match mode {
+            RoundingMode::Rne => rne_round,
+            RoundingMode::Rtz => false,
+            RoundingMode::Rmm => guard,
+            // The magnitude rounds up when the (negative) value rounds down.
+            RoundingMode::Rdn => negate_input && inexact,
+            RoundingMode::Rup => !negate_input && inexact,
+        };
+        core_row.inexact = F::from_bool(inexact);
+        core_row.rne_round = F::from_bool(rne_round);
         core_row.round_up = F::from_bool(round_up);
         // Reconstruct carries from the native result vs the un-rounded sig.
         let y0v = core_row.shrn.y[0].as_canonical_u32();
@@ -618,6 +721,8 @@ fn fill_fcvt_i2f_witness<F: PrimeField32>(
         core_row.shrn = ShrnCols::<F, 7>::default();
         core_row.y0_high7 = F::ZERO;
         core_row.lsb = F::ZERO;
+        core_row.inexact = F::ZERO;
+        core_row.rne_round = F::ZERO;
         core_row.round_up = F::ZERO;
         core_row.rc0 = F::ZERO;
         core_row.rc1 = F::ZERO;
@@ -713,13 +818,13 @@ mod tests {
     type F = BabyBear;
     type TestI = BasicAdapterInterface<F, MinimalInstruction<F>, 1, 1, 4, 4>;
 
-    fn row(a_bits: u32, is_wu: bool) -> Vec<F> {
+    fn row(a_bits: u32, is_wu: bool, mode: RoundingMode) -> Vec<F> {
         let chip = Arc::new(VariableRangeCheckerChip::new(VariableRangeCheckerBus::new(
             0, 16,
         )));
         let mut buf = vec![F::ZERO; FcvtI2FCoreCols::<F>::width()];
         let row: &mut FcvtI2FCoreCols<F> = buf.as_mut_slice().borrow_mut();
-        fill_fcvt_i2f_witness(row, a_bits, is_wu, &chip);
+        fill_fcvt_i2f_witness(row, a_bits, is_wu, mode, &chip);
         buf
     }
 
@@ -729,6 +834,29 @@ mod tests {
         VmCoreAir::<NumericBuilder<F>, TestI>::eval(&air, &mut b, buf, F::ZERO);
         b
     }
+
+    fn all_modes() -> impl Iterator<Item = (bool, RoundingMode)> {
+        [false, true]
+            .into_iter()
+            .flat_map(|is_wu| RoundingMode::ALL.into_iter().map(move |mode| (is_wu, mode)))
+    }
+
+    /// Exact (p <= 23), tie, round-up/down, carry-into-exponent, and
+    /// sign-boundary inputs.
+    const CASES: [u32; 12] = [
+        0x0000_0000, // zero
+        0x0000_00FF, // exact
+        0x0100_0001, // 2^24 + 1 (tie)
+        0x0100_0003, // 2^24 + 3 (discarded > 1/2)
+        0x0100_0002, // 2^24 + 2 (exact)
+        0xFEFF_FFFF, // -(2^24 + 1)
+        0x7FFF_FFFF, // i32::MAX (carry into the exponent on round-up)
+        0x8000_0000, // i32::MIN (exact 2^31)
+        0x8000_0001, // i32::MIN + 1 (rounds) / 2^31 + 1 as u32
+        0xFFFF_FFFF, // -1 / u32::MAX (carry into the exponent on round-up)
+        0xFFFF_FF00, // u32::MAX - 255 (exact)
+        0x0080_0001, // 2^23 + 1 (exact)
+    ];
 
     #[test]
     fn honest_rows_pass() {
@@ -743,12 +871,68 @@ mod tests {
             (0x40000000, true),
         ] {
             for is_wu in [is_wu, !is_wu] {
-                let buf = row(bits, is_wu);
+                let buf = row(bits, is_wu, RoundingMode::Rne);
                 assert!(
                     eval(&buf).ok(),
                     "fcvt_i2f a={bits:#x} wu={is_wu}: {:?}",
                     eval(&buf).failures
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn honest_rows_pass_all_modes() {
+        for bits in CASES {
+            for (is_wu, mode) in all_modes() {
+                let buf = row(bits, is_wu, mode);
+                let b = eval(&buf);
+                assert!(
+                    b.ok(),
+                    "fcvt_i2f a={bits:#x} wu={is_wu} {mode:?}: {:?}",
+                    b.failures
+                );
+            }
+        }
+    }
+
+    /// Witness bytes must agree with the native reference for every mode, on
+    /// boundary-heavy and random inputs.
+    #[test]
+    fn witness_matches_reference_all_modes() {
+        let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng as u32
+        };
+        let mut inputs: Vec<u32> = CASES.to_vec();
+        // Values around the rounding boundaries 2^23 / 2^24 / 2^31 / 2^32 and
+        // near ties, plus fully random ones.
+        for base in [1u32 << 23, 1 << 24, 1 << 25, 1 << 30, 1 << 31] {
+            for d in [-3i64, -2, -1, 0, 1, 2, 3] {
+                inputs.push((base as i64 + d) as u32);
+                inputs.push((-(base as i64 + d)) as u32);
+            }
+        }
+        for _ in 0..400 {
+            inputs.push(next());
+        }
+        let chip = Arc::new(VariableRangeCheckerChip::new(VariableRangeCheckerBus::new(
+            0, 16,
+        )));
+        for bits in inputs {
+            for (is_wu, mode) in all_modes() {
+                let mut buf = vec![F::ZERO; FcvtI2FCoreCols::<F>::width()];
+                let r: &mut FcvtI2FCoreCols<F> = buf.as_mut_slice().borrow_mut();
+                fill_fcvt_i2f_witness(r, bits, is_wu, mode, &chip);
+                let want = fcvt_i2f_result(bits, is_wu, mode);
+                let got = u32::from_le_bytes(core::array::from_fn(|i| {
+                    r.result[i].as_canonical_u32() as u8
+                }));
+                assert_eq!(got, want, "a={bits:#x} wu={is_wu} {mode:?}");
+                assert!(eval(&buf).ok(), "a={bits:#x} wu={is_wu} {mode:?}");
             }
         }
     }
@@ -763,10 +947,57 @@ mod tests {
 
     #[test]
     fn corrupt_result_byte_rejected() {
-        let mut buf = row(42, false);
+        let mut buf = row(42, false, RoundingMode::Rne);
         let row: &mut FcvtI2FCoreCols<F> = buf.as_mut_slice().borrow_mut();
         row.result[0] += F::ONE;
         assert!(!eval(&buf).ok(), "corrupting a result byte must fail");
+    }
+
+    /// A mode flag flipped on its own breaks the one-hot / opcode pin.
+    #[test]
+    fn corrupt_mode_flag_rejected() {
+        for (is_wu, mode) in all_modes() {
+            let buf = row(0x0100_0001, is_wu, mode);
+            for flag in ["rne_flag", "rtz_flag", "rdn_flag", "rup_flag", "rmm_flag"] {
+                let mut bad = buf.clone();
+                let r: &mut FcvtI2FCoreCols<F> = bad.as_mut_slice().borrow_mut();
+                match flag {
+                    "rne_flag" => r.rne_flag = F::ONE - r.rne_flag,
+                    "rtz_flag" => r.rtz_flag = F::ONE - r.rtz_flag,
+                    "rdn_flag" => r.rdn_flag = F::ONE - r.rdn_flag,
+                    "rup_flag" => r.rup_flag = F::ONE - r.rup_flag,
+                    _ => r.rmm_flag = F::ONE - r.rmm_flag,
+                }
+                let b = eval(&bad);
+                assert!(!b.ok(), "{mode:?} wu={is_wu}: flipping {flag} must fail");
+            }
+        }
+    }
+
+    /// `round_up` is pinned on every nonzero-input row (±1 must fail).
+    #[test]
+    fn corrupt_round_up_rejected() {
+        for bits in [
+            0x0100_0001u32,
+            0x0100_0003,
+            0x7FFF_FFFF,
+            0x8000_0001,
+            0xFFFF_FFFF,
+        ] {
+            for (is_wu, mode) in all_modes() {
+                let buf = row(bits, is_wu, mode);
+                for delta in [F::ONE, F::NEG_ONE] {
+                    let mut bad = buf.clone();
+                    let br: &mut FcvtI2FCoreCols<F> = bad.as_mut_slice().borrow_mut();
+                    br.round_up += delta;
+                    let b = eval(&bad);
+                    assert!(
+                        !b.ok(),
+                        "a={bits:#x} wu={is_wu} {mode:?}: round_up += {delta:?} must fail"
+                    );
+                }
+            }
+        }
     }
 
     /// Result bytes + routing selectors must be pinned.
@@ -789,19 +1020,36 @@ mod tests {
             (0xFFFFFFFF, true),
             (0u32, false),
         ] {
-            let buf = row(bits, is_wu);
-            assert!(eval(&buf).ok(), "honest fcvt_i2f failed");
-            let mut pinned = vec!["result__0", "result__1", "result__2", "result__3", "a_sign"];
-            if bits != 0 {
-                pinned.push("round_up");
+            for (_, mode) in all_modes().filter(|&(wu, _)| wu == is_wu) {
+                let buf = row(bits, is_wu, mode);
+                assert!(eval(&buf).ok(), "honest fcvt_i2f failed");
+                let mut pinned = vec![
+                    "result__0",
+                    "result__1",
+                    "result__2",
+                    "result__3",
+                    "a_sign",
+                    "rne_flag",
+                    "rtz_flag",
+                    "rdn_flag",
+                    "rup_flag",
+                    "rmm_flag",
+                ];
+                if bits != 0 {
+                    pinned.push("round_up");
+                    pinned.push("inexact");
+                    pinned.push("rne_round");
+                    pinned.push("shrn__guard");
+                    pinned.push("shrn__sticky");
+                }
+                assert_columns_constrained(
+                    &buf,
+                    eval_full,
+                    &names,
+                    &pinned,
+                    &format!("fcvt_i2f a={bits:#x} wu={is_wu} {mode:?}"),
+                );
             }
-            assert_columns_constrained(
-                &buf,
-                eval_full,
-                &names,
-                &pinned,
-                &format!("fcvt_i2f a={bits:#x} wu={is_wu}"),
-            );
         }
     }
 }

@@ -32,6 +32,7 @@ use openvm_rv32f_circuit::{
     fsub::fsub_s,
     Rv32FConfig,
 };
+use openvm_rv32f_guest::RoundingMode;
 use openvm_rv32f_transpiler::FpOpcode;
 use openvm_stark_sdk::{
     openvm_stark_backend::p3_field::PrimeCharacteristicRing, p3_baby_bear::BabyBear,
@@ -40,7 +41,38 @@ use openvm_stark_sdk::{
 type F = BabyBear;
 
 const FP_AS: u32 = RV32_REGISTER_AS;
-const NUM_VARIANTS: u8 = 22;
+/// One variant per (w/wu, mode) float -> int opcode, then per int -> float opcode.
+const NUM_F2I: u8 = 10;
+const NUM_I2F: u8 = 10;
+const SEL_F2I: u8 = 13;
+const SEL_I2F: u8 = SEL_F2I + NUM_F2I;
+const SEL_SQRT: u8 = SEL_I2F + NUM_I2F;
+const SEL_FMA: u8 = SEL_SQRT + 1;
+const NUM_VARIANTS: u8 = SEL_FMA + 4;
+
+/// `(is_wu, mode)` of conversion variant `sel` (which must be in range).
+fn conversion(sel: u8) -> (bool, RoundingMode) {
+    let idx = if sel < SEL_I2F {
+        (sel - SEL_F2I) as usize
+    } else {
+        (sel - SEL_I2F) as usize
+    };
+    let is_wu = idx % 2 == 1;
+    let modes: [RoundingMode; 5] = if sel < SEL_I2F {
+        [RoundingMode::Rtz, RoundingMode::Rne, RoundingMode::Rdn, RoundingMode::Rup, RoundingMode::Rmm]
+    } else {
+        [RoundingMode::Rne, RoundingMode::Rtz, RoundingMode::Rdn, RoundingMode::Rup, RoundingMode::Rmm]
+    };
+    (is_wu, modes[idx / 2])
+}
+
+fn conversion_opcode(sel: u8) -> FpOpcode {
+    if sel < SEL_I2F {
+        FpOpcode::fcvt_f2i(conversion(sel).1, conversion(sel).0)
+    } else {
+        FpOpcode::fcvt_i2f(conversion(sel).1, conversion(sel).0)
+    }
+}
 const MAX_OPS: usize = 24;
 
 static EXECUTOR: OnceLock<VmExecutor<F, Rv32FConfig>> = OnceLock::new();
@@ -67,17 +99,14 @@ fn make_instruction(sel: u8, rd: u32, rs1: u32, rs2: u32, rs3: u32) -> Instructi
         10 => FpOpcode::FLT_S,
         11 => FpOpcode::FLE_S,
         12 => FpOpcode::FCLASS_S,
-        13 => FpOpcode::FCVT_W_S,
-        14 => FpOpcode::FCVT_WU_S,
-        15 => FpOpcode::FCVT_S_W,
-        16 => FpOpcode::FCVT_S_WU,
-        17 => FpOpcode::FSQRT_S,
-        18 => FpOpcode::FMADD_S,
-        19 => FpOpcode::FMSUB_S,
-        20 => FpOpcode::FNMSUB_S,
+        13..=32 => conversion_opcode(sel),
+        33 => FpOpcode::FSQRT_S,
+        34 => FpOpcode::FMADD_S,
+        35 => FpOpcode::FMSUB_S,
+        36 => FpOpcode::FNMSUB_S,
         _ => FpOpcode::FNMADD_S,
     };
-    if sel >= 18 {
+    if sel >= SEL_FMA {
         // ternary: a=rd, b=rs1, c=rs2, d=rs3, e=fp_as
         Instruction::new(
             VmOpcode::from_usize(opcode.global_opcode_usize()),
@@ -89,7 +118,7 @@ fn make_instruction(sel: u8, rd: u32, rs1: u32, rs2: u32, rs3: u32) -> Instructi
             F::ZERO,
             F::ZERO,
         )
-    } else if (12..=17).contains(&sel) {
+    } else if (12..SEL_FMA).contains(&sel) {
         // unary: a=rd, b=rs1, c=0, d=e=fp_as
         Instruction::new(
             VmOpcode::from_usize(opcode.global_opcode_usize()),
@@ -130,14 +159,18 @@ fn expected(sel: u8, a: u32, b: u32, c: u32) -> u32 {
         10 => fcmp_result(a, b, FcmpOp::Lt),
         11 => fcmp_result(a, b, FcmpOp::Le),
         12 => fclass_s(a),
-        13 => fcvt_f2i_result(a, false),
-        14 => fcvt_f2i_result(a, true),
-        15 => fcvt_i2f_result(a, false),
-        16 => fcvt_i2f_result(a, true),
-        17 => fsqrt_s(a),
-        18 => fmadd_result(a, b, c, FmaddOp::Madd),
-        19 => fmadd_result(a, b, c, FmaddOp::Msub),
-        20 => fmadd_result(a, b, c, FmaddOp::Nmsub),
+        13..=32 => {
+            let (is_wu, mode) = conversion(sel);
+            if sel < SEL_I2F {
+                fcvt_f2i_result(a, is_wu, mode)
+            } else {
+                fcvt_i2f_result(a, is_wu, mode)
+            }
+        }
+        33 => fsqrt_s(a),
+        34 => fmadd_result(a, b, c, FmaddOp::Madd),
+        35 => fmadd_result(a, b, c, FmaddOp::Msub),
+        36 => fmadd_result(a, b, c, FmaddOp::Nmsub),
         _ => fmadd_result(a, b, c, FmaddOp::Nmadd),
     }
 }
@@ -187,7 +220,7 @@ fuzz_target!(|data: &[u8]| {
     for op in &ops {
         regs.insert(op.rs1, op.a);
         regs.insert(op.rs2, op.b);
-        if op.sel >= 18 {
+        if op.sel >= SEL_FMA {
             regs.insert(op.rs3, op.c);
         }
     }

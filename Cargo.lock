@@ -1366,6 +1366,7 @@ dependencies = [
  "openvm-circuit-primitives",
  "openvm-instructions",
  "openvm-rv32f-circuit",
+ "openvm-rv32f-guest",
  "openvm-rv32f-transpiler",
  "openvm-rv32im-circuit",
  "openvm-rv32im-transpiler",

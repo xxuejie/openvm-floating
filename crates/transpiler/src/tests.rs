@@ -6,7 +6,7 @@
 //! fmv.s.x, flw, fsw, fclass, fcvt) encode their read/write address spaces in
 //! the `d`/`e`/`f` fields, which the circuit chips rely on.
 
-use openvm_rv32f_guest::{RM_RDN, RM_RMM, RM_RUP};
+use openvm_rv32f_guest::{RM_RDN, RM_RMM, RM_RTZ, RM_RUP};
 use openvm_stark_backend::p3_field::PrimeField32;
 use openvm_stark_sdk::p3_baby_bear::BabyBear;
 use openvm_transpiler::TranspilerOutput;
@@ -117,11 +117,12 @@ fn fclass_fields() {
 /// fcvt.w.s: read fp, write int; fcvt.s.w: read int, write fp.
 #[test]
 fn fcvt_fields() {
-    // fcvt.w.s requires RTZ; fcvt.s.w requires RNE (or DYN).
+    // The operand layout is independent of the rounding mode; check the
+    // non-default modes too.
     let fcvt_w = enc(
         RV32_FP_OPCODE,
         9,
-        RM_RTZ,
+        RM_RDN,
         3,
         FCVT_RS2_W as u32,
         FCVT_W_S_FUNCT7,
@@ -138,6 +139,10 @@ fn fcvt_fields() {
     let fs = fields(&trans(&Rv32FTranspilerExtension::new_f(), fcvt_s));
     assert_eq!(fw, (4 * 9, 4 * 3, 0, 1, 5, 0, 0)); // fp -> int
     assert_eq!(fs, (4 * 9, 4 * 3, 0, 5, 1, 0, 0)); // int -> fp
+    let fwr = fields(&trans(&Rv32FTranspilerExtension::new_zfinx(), fcvt_w));
+    let fsr = fields(&trans(&Rv32FTranspilerExtension::new_zfinx(), fcvt_s));
+    assert_eq!(fwr, (4 * 9, 4 * 3, 0, 1, 1, 0, 0));
+    assert_eq!(fsr, (4 * 9, 4 * 3, 0, 1, 1, 0, 0));
 }
 
 /// Binary FP ops: all operands in fp_as, d = e = fp_as.
@@ -204,7 +209,10 @@ fn falls_through() {
 }
 
 fn is_unimp(insn: u32) -> bool {
-    let ext = Rv32FTranspilerExtension::new_f();
+    is_unimp_ext(&Rv32FTranspilerExtension::new_f(), insn)
+}
+
+fn is_unimp_ext(ext: &Rv32FTranspilerExtension, insn: u32) -> bool {
     let out: TranspilerOutput<F> = ext
         .process_custom(&[insn])
         .expect("expected a transpile hit");
@@ -212,8 +220,8 @@ fn is_unimp(insn: u32) -> bool {
     inst.opcode == openvm_transpiler::util::unimp::<F>().opcode
 }
 
-fn is_opcode(insn: u32, op: FpOpcode) -> bool {
-    let out = trans(&Rv32FTranspilerExtension::new_f(), insn);
+fn is_opcode(ext: &Rv32FTranspilerExtension, insn: u32, op: FpOpcode) -> bool {
+    let out = trans(ext, insn);
     out.opcode == op.global_opcode()
 }
 
@@ -222,10 +230,12 @@ fn is_opcode(insn: u32, op: FpOpcode) -> bool {
 fn rm_policy_rne_ops() {
     // fadd.s
     assert!(is_opcode(
+        &Rv32FTranspilerExtension::new_f(),
         enc(RV32_FP_OPCODE, 2, RM_RNE, 3, 4, FADD_S_FUNCT7),
         FpOpcode::FADD_S
     ));
     assert!(is_opcode(
+        &Rv32FTranspilerExtension::new_f(),
         enc(RV32_FP_OPCODE, 2, RM_DYN, 3, 4, FADD_S_FUNCT7),
         FpOpcode::FADD_S
     ));
@@ -238,10 +248,12 @@ fn rm_policy_rne_ops() {
 
     // fsqrt.s
     assert!(is_opcode(
+        &Rv32FTranspilerExtension::new_f(),
         enc(RV32_FP_OPCODE, 2, RM_RNE, 3, 0, FSQRT_S_FUNCT7),
         FpOpcode::FSQRT_S
     ));
     assert!(is_opcode(
+        &Rv32FTranspilerExtension::new_f(),
         enc(RV32_FP_OPCODE, 2, RM_DYN, 3, 0, FSQRT_S_FUNCT7),
         FpOpcode::FSQRT_S
     ));
@@ -258,69 +270,120 @@ fn rm_policy_rne_ops() {
     let fmadd = |rm: u8| {
         (4u32 << 20) | (3u32 << 15) | ((rm as u32) << 12) | (2u32 << 7) | (FMADD_S_OPCODE as u32)
     };
-    assert!(is_opcode(fmadd(RM_RNE), FpOpcode::FMADD_S));
+    assert!(is_opcode(
+        &Rv32FTranspilerExtension::new_f(),
+        fmadd(RM_RNE),
+        FpOpcode::FMADD_S
+    ));
     assert!(is_unimp(fmadd(RM_RTZ)));
 }
 
-/// fcvt.w[u].s: RTZ only (AIR truncates). RNE/DYN/other → UNIMP.
+/// fcvt.w[u].s: every static mode has its own opcode; DYN -> the RNE opcode;
+/// reserved encodings (101, 110) -> UNIMP.
 #[test]
 fn rm_policy_fcvt_f2i() {
+    let expected: [(u8, FpOpcode, FpOpcode); 5] = [
+        (RM_RNE, FpOpcode::FCVT_W_S_RNE, FpOpcode::FCVT_WU_S_RNE),
+        (RM_RTZ, FpOpcode::FCVT_W_S, FpOpcode::FCVT_WU_S),
+        (RM_RDN, FpOpcode::FCVT_W_S_RDN, FpOpcode::FCVT_WU_S_RDN),
+        (RM_RUP, FpOpcode::FCVT_W_S_RUP, FpOpcode::FCVT_WU_S_RUP),
+        (RM_RMM, FpOpcode::FCVT_W_S_RMM, FpOpcode::FCVT_WU_S_RMM),
+    ];
+    for (rm, w, wu) in expected {
+        for ext in [
+            Rv32FTranspilerExtension::new_f(),
+            Rv32FTranspilerExtension::new_zfinx(),
+        ] {
+            assert!(is_opcode(
+                &ext,
+                enc(RV32_FP_OPCODE, 9, rm, 3, FCVT_RS2_W as u32, FCVT_W_S_FUNCT7),
+                w
+            ));
+            assert!(is_opcode(
+                &ext,
+                enc(
+                    RV32_FP_OPCODE,
+                    9,
+                    rm,
+                    3,
+                    FCVT_RS2_WU as u32,
+                    FCVT_W_S_FUNCT7
+                ),
+                wu
+            ));
+        }
+    }
+    // DYN selects frm, which the psABI fixes to RNE: same opcode as explicit RNE.
     assert!(is_opcode(
+        &Rv32FTranspilerExtension::new_f(),
         enc(
             RV32_FP_OPCODE,
             9,
-            RM_RTZ,
+            RM_DYN,
             3,
             FCVT_RS2_W as u32,
             FCVT_W_S_FUNCT7
         ),
-        FpOpcode::FCVT_W_S
+        FpOpcode::FCVT_W_S_RNE
     ));
     assert!(is_opcode(
+        &Rv32FTranspilerExtension::new_f(),
         enc(
             RV32_FP_OPCODE,
             9,
-            RM_RTZ,
+            RM_DYN,
             3,
             FCVT_RS2_WU as u32,
             FCVT_W_S_FUNCT7
         ),
-        FpOpcode::FCVT_WU_S
+        FpOpcode::FCVT_WU_S_RNE
     ));
-    for bad in [RM_RNE, RM_DYN, RM_RDN, RM_RUP, RM_RMM] {
-        assert!(
-            is_unimp(enc(
-                RV32_FP_OPCODE,
-                9,
-                bad,
-                3,
-                FCVT_RS2_W as u32,
-                FCVT_W_S_FUNCT7
-            )),
-            "fcvt.w.s rm={bad} should UNIMP"
-        );
-        assert!(
-            is_unimp(enc(
-                RV32_FP_OPCODE,
-                9,
-                bad,
-                3,
-                FCVT_RS2_WU as u32,
-                FCVT_W_S_FUNCT7
-            )),
-            "fcvt.wu.s rm={bad} should UNIMP"
-        );
+    for bad in [0b101u8, 0b110] {
+        for rs2 in [FCVT_RS2_W, FCVT_RS2_WU] {
+            assert!(
+                is_unimp(enc(RV32_FP_OPCODE, 9, bad, 3, rs2 as u32, FCVT_W_S_FUNCT7)),
+                "fcvt.w.s rm={bad:03b} should UNIMP"
+            );
+        }
     }
 }
 
-/// fcvt.s.w[u]: RNE or DYN only (AIR is RNE). Other RMs → UNIMP.
+/// fcvt.s.w[u]: every static mode has its own opcode; DYN -> the RNE opcode;
+/// reserved encodings -> UNIMP.
 #[test]
 fn rm_policy_fcvt_i2f() {
+    let expected: [(u8, FpOpcode, FpOpcode); 5] = [
+        (RM_RNE, FpOpcode::FCVT_S_W, FpOpcode::FCVT_S_WU),
+        (RM_RTZ, FpOpcode::FCVT_S_W_RTZ, FpOpcode::FCVT_S_WU_RTZ),
+        (RM_RDN, FpOpcode::FCVT_S_W_RDN, FpOpcode::FCVT_S_WU_RDN),
+        (RM_RUP, FpOpcode::FCVT_S_W_RUP, FpOpcode::FCVT_S_WU_RUP),
+        (RM_RMM, FpOpcode::FCVT_S_W_RMM, FpOpcode::FCVT_S_WU_RMM),
+    ];
+    for (rm, w, wu) in expected {
+        assert!(is_opcode(
+            &Rv32FTranspilerExtension::new_f(),
+            enc(RV32_FP_OPCODE, 9, rm, 3, FCVT_RS2_W as u32, FCVT_S_W_FUNCT7),
+            w
+        ));
+        assert!(is_opcode(
+            &Rv32FTranspilerExtension::new_f(),
+            enc(
+                RV32_FP_OPCODE,
+                9,
+                rm,
+                3,
+                FCVT_RS2_WU as u32,
+                FCVT_S_W_FUNCT7
+            ),
+            wu
+        ));
+    }
     assert!(is_opcode(
+        &Rv32FTranspilerExtension::new_f(),
         enc(
             RV32_FP_OPCODE,
             9,
-            RM_RNE,
+            RM_DYN,
             3,
             FCVT_RS2_W as u32,
             FCVT_S_W_FUNCT7
@@ -328,6 +391,7 @@ fn rm_policy_fcvt_i2f() {
         FpOpcode::FCVT_S_W
     ));
     assert!(is_opcode(
+        &Rv32FTranspilerExtension::new_f(),
         enc(
             RV32_FP_OPCODE,
             9,
@@ -338,17 +402,34 @@ fn rm_policy_fcvt_i2f() {
         ),
         FpOpcode::FCVT_S_WU
     ));
-    for bad in [RM_RTZ, RM_RDN, RM_RUP, RM_RMM] {
-        assert!(
-            is_unimp(enc(
-                RV32_FP_OPCODE,
-                9,
-                bad,
-                3,
-                FCVT_RS2_W as u32,
-                FCVT_S_W_FUNCT7
-            )),
-            "fcvt.s.w rm={bad} should UNIMP"
-        );
+    for bad in [0b101u8, 0b110] {
+        for rs2 in [FCVT_RS2_W, FCVT_RS2_WU] {
+            assert!(
+                is_unimp(enc(RV32_FP_OPCODE, 9, bad, 3, rs2 as u32, FCVT_S_W_FUNCT7)),
+                "fcvt.s.w rm={bad:03b} should UNIMP"
+            );
+        }
     }
+}
+
+/// fcvt.l.* (rs2 = 0b00010) are RV64-only and fall through untouched.
+#[test]
+fn fcvt_long_falls_through() {
+    let ext: &dyn TranspilerExtension<F> = &Rv32FTranspilerExtension::new_f();
+    for funct7 in [FCVT_W_S_FUNCT7, FCVT_S_W_FUNCT7] {
+        let insn = enc(RV32_FP_OPCODE, 9, RM_RNE, 3, 0b00010, funct7);
+        assert!(ext.process_custom(&[insn]).is_none());
+    }
+}
+
+/// The RNE mapping must agree with the opcode helper for every mode.
+#[test]
+fn rounding_mode_from_rm() {
+    use openvm_rv32f_guest::RoundingMode;
+    for mode in RoundingMode::ALL {
+        assert_eq!(RoundingMode::from_rm(mode.rm()), Some(mode));
+    }
+    assert_eq!(RoundingMode::from_rm(RM_DYN), Some(RoundingMode::Rne));
+    assert_eq!(RoundingMode::from_rm(0b101), None);
+    assert_eq!(RoundingMode::from_rm(0b110), None);
 }

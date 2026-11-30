@@ -78,6 +78,58 @@ pub const RM_RUP: u8 = 0b011; // Round Up (toward +inf)
 pub const RM_RMM: u8 = 0b100; // Round to Nearest, ties to Max Magnitude
 pub const RM_DYN: u8 = 0b111; // Dynamic rounding mode (uses FCSR)
 
+/// The five IEEE 754-2008 / RISC-V static rounding modes, in `rm`-field
+/// encoding order. `DYN` is not a mode of its own: it selects the `frm` CSR,
+/// which the VM does not have (the psABI fixes `frm = RNE` at every call
+/// boundary, so `DYN` is transpiled as [`RoundingMode::Rne`]).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+pub enum RoundingMode {
+    /// Round to Nearest, ties to Even (`rm = 000`).
+    Rne = RM_RNE,
+    /// Round toward Zero (`rm = 001`).
+    Rtz = RM_RTZ,
+    /// Round Down, toward -inf (`rm = 010`).
+    Rdn = RM_RDN,
+    /// Round Up, toward +inf (`rm = 011`).
+    Rup = RM_RUP,
+    /// Round to Nearest, ties to Max Magnitude (`rm = 100`).
+    Rmm = RM_RMM,
+}
+
+impl RoundingMode {
+    /// All static modes, in `rm`-field encoding order.
+    pub const ALL: [RoundingMode; 5] = [
+        RoundingMode::Rne,
+        RoundingMode::Rtz,
+        RoundingMode::Rdn,
+        RoundingMode::Rup,
+        RoundingMode::Rmm,
+    ];
+
+    /// The static rounding mode selected by an instruction's `rm` field.
+    ///
+    /// `DYN` (111) resolves to RNE (see the type docs); the reserved static
+    /// encodings 101 and 110 return `None`.
+    #[inline]
+    pub const fn from_rm(rm: u8) -> Option<Self> {
+        match rm {
+            RM_RNE | RM_DYN => Some(RoundingMode::Rne),
+            RM_RTZ => Some(RoundingMode::Rtz),
+            RM_RDN => Some(RoundingMode::Rdn),
+            RM_RUP => Some(RoundingMode::Rup),
+            RM_RMM => Some(RoundingMode::Rmm),
+            _ => None,
+        }
+    }
+
+    /// The `rm`-field encoding of this static mode (never `DYN`).
+    #[inline]
+    pub const fn rm(self) -> u8 {
+        self as u8
+    }
+}
+
 /// Address space for FP registers when using F extension mode.
 /// Zfinx mode uses AS 1 (integer registers) instead.
 pub const RV32_FP_REGISTER_AS: u32 = 5;

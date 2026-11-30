@@ -4,12 +4,13 @@ use openvm_instructions::{
     LocalOpcode,
 };
 use openvm_rv32f_guest::{
-    FADD_S_FUNCT7, FCLASS_FUNCT3, FCLASS_S_FUNCT7, FCMP_S_FUNCT7, FCVT_RS2_W, FCVT_RS2_WU,
-    FCVT_S_W_FUNCT7, FCVT_W_S_FUNCT7, FDIV_S_FUNCT7, FEQ_FUNCT3, FLE_FUNCT3, FLT_FUNCT3,
-    FLW_FSW_FUNCT3, FMADD_S_OPCODE, FMAX_FUNCT3, FMIN_FUNCT3, FMIN_S_FUNCT7, FMSUB_S_OPCODE,
-    FMUL_S_FUNCT7, FMV_S_X_FUNCT7, FMV_X_S_FUNCT3, FNMADD_S_OPCODE, FNMSUB_S_OPCODE, FSGNJN_FUNCT3,
-    FSGNJX_FUNCT3, FSGNJ_FUNCT3, FSGNJ_S_FUNCT7, FSQRT_S_FUNCT7, FSUB_S_FUNCT7, RM_DYN, RM_RNE,
-    RM_RTZ, RV32_FP_OPCODE, RV32_FP_REGISTER_AS, RV32_LOAD_FP_OPCODE, RV32_STORE_FP_OPCODE,
+    RoundingMode, FADD_S_FUNCT7, FCLASS_FUNCT3, FCLASS_S_FUNCT7, FCMP_S_FUNCT7, FCVT_RS2_W,
+    FCVT_RS2_WU, FCVT_S_W_FUNCT7, FCVT_W_S_FUNCT7, FDIV_S_FUNCT7, FEQ_FUNCT3, FLE_FUNCT3,
+    FLT_FUNCT3, FLW_FSW_FUNCT3, FMADD_S_OPCODE, FMAX_FUNCT3, FMIN_FUNCT3, FMIN_S_FUNCT7,
+    FMSUB_S_OPCODE, FMUL_S_FUNCT7, FMV_S_X_FUNCT7, FMV_X_S_FUNCT3, FNMADD_S_OPCODE,
+    FNMSUB_S_OPCODE, FSGNJN_FUNCT3, FSGNJX_FUNCT3, FSGNJ_FUNCT3, FSGNJ_S_FUNCT7, FSQRT_S_FUNCT7,
+    FSUB_S_FUNCT7, RM_DYN, RM_RNE, RV32_FP_OPCODE, RV32_FP_REGISTER_AS, RV32_LOAD_FP_OPCODE,
+    RV32_STORE_FP_OPCODE,
 };
 use openvm_stark_backend::p3_field::PrimeField32;
 use openvm_transpiler::{TranspilerExtension, TranspilerOutput};
@@ -21,6 +22,19 @@ pub use instructions::*;
 #[cfg(test)]
 mod tests;
 
+/// Log and build the UNIMP (`TERMINATE` with exit code 2) that replaces an F
+/// instruction whose rounding mode the AIR does not implement.
+///
+/// A silent exit-2 deep inside a guest is nearly undebuggable, so (like the
+/// rv32im transpiler does for CSR/system instructions) say what was dropped.
+fn unimp_rounding_mode<F: PrimeField32>(instruction_u32: u32, rm: u8) -> TranspilerOutput<F> {
+    eprintln!(
+        "openvm-rv32f: transpiling F instruction {instruction_u32:08x} (opcode = {:07b}, rm = {rm:03b}) to unimp: rounding mode not supported by the AIR",
+        instruction_u32 & 0x7f
+    );
+    TranspilerOutput::one_to_one(openvm_transpiler::util::unimp())
+}
+
 /// Transpiler extension for RISC-V F / Zfinx single-precision floating-point instructions.
 ///
 /// Recognizes OPC-FP (0x53) instructions and converts them to OpenVM opcodes.
@@ -29,8 +43,10 @@ mod tests;
 /// - AS 5 (FP registers) for F extension mode
 ///
 /// Rounding-mode policy (must match what the AIR implements; others → UNIMP):
-/// - Arithmetic / FMA / fsqrt / fcvt.s.w[u]: RNE or DYN (DYN treated as RNE; no FCSR).
-/// - fcvt.w[u].s: RTZ only (circuit always truncates; DYN/RNE rejected for honesty).
+/// - fcvt.w[u].s and fcvt.s.w[u]: all five static modes (RNE / RTZ / RDN / RUP / RMM).
+/// - Arithmetic / FMA / fsqrt: RNE or DYN only.
+/// - DYN is treated as RNE everywhere: there is no FCSR, and the psABI fixes
+///   `frm = RNE` at every call boundary, so a conformant guest observes RNE.
 /// - Sign-inject / minmax / compare / fclass / fmv / flw / fsw: no rm field (funct3 is op).
 pub struct Rv32FTranspilerExtension {
     /// Address space for FP register operands.
@@ -87,9 +103,7 @@ impl<F: PrimeField32> TranspilerExtension<F> for Rv32FTranspilerExtension {
                 return None; // not single-precision (e.g. fmadd.d)
             }
             if funct3 != RM_RNE && funct3 != RM_DYN {
-                return Some(TranspilerOutput::one_to_one(
-                    openvm_transpiler::util::unimp(),
-                ));
+                return Some(unimp_rounding_mode(instruction_u32, funct3));
             }
             let rd = ((instruction_u32 >> 7) & 0b11111) as usize;
             let rs1 = ((instruction_u32 >> 15) & 0b11111) as usize;
@@ -263,9 +277,7 @@ impl<F: PrimeField32> TranspilerExtension<F> for Rv32FTranspilerExtension {
                 return None;
             }
             if rm != RM_RNE && rm != RM_DYN {
-                return Some(TranspilerOutput::one_to_one(
-                    openvm_transpiler::util::unimp(),
-                ));
+                return Some(unimp_rounding_mode(instruction_u32, rm));
             }
             return Some(TranspilerOutput::one_to_one(Instruction::new(
                 openvm_instructions::VmOpcode::from_usize(FpOpcode::FSQRT_S.global_opcode_usize()),
@@ -283,20 +295,13 @@ impl<F: PrimeField32> TranspilerExtension<F> for Rv32FTranspilerExtension {
         // fcvt.s.w / fcvt.s.wu (int -> float). The rs2 field selects
         // the integer type.
         // RM policy matches the AIR (reject anything the circuit does not implement):
-        // - fcvt.w[u].s: RTZ only (AIR always truncates; no FCSR so DYN is rejected)
-        // - fcvt.s.w[u]: RNE or DYN-as-RNE (AIR implements RNE; large ints are inexact)
+        // - fcvt.w[u].s: all five static modes; one opcode per (mode, w/wu)
+        // - fcvt.s.w[u]: all five static modes; one opcode per (mode, w/wu)
+        // - DYN -> RNE (no FCSR; psABI fixes frm = RNE); reserved encodings -> UNIMP
         if funct7 == FCVT_W_S_FUNCT7 || funct7 == FCVT_S_W_FUNCT7 {
-            if funct7 == FCVT_W_S_FUNCT7 {
-                if rm != RM_RTZ {
-                    return Some(TranspilerOutput::one_to_one(
-                        openvm_transpiler::util::unimp(),
-                    ));
-                }
-            } else if rm != RM_RNE && rm != RM_DYN {
-                return Some(TranspilerOutput::one_to_one(
-                    openvm_transpiler::util::unimp(),
-                ));
-            }
+            let Some(mode) = RoundingMode::from_rm(rm) else {
+                return Some(unimp_rounding_mode(instruction_u32, rm));
+            };
             let is_wu = match dec_insn.rs2 as u8 {
                 FCVT_RS2_W => false,
                 FCVT_RS2_WU => true,
@@ -304,21 +309,13 @@ impl<F: PrimeField32> TranspilerExtension<F> for Rv32FTranspilerExtension {
             };
             let (opcode_out, read_as, write_as) = if funct7 == FCVT_W_S_FUNCT7 {
                 (
-                    if is_wu {
-                        FpOpcode::FCVT_WU_S
-                    } else {
-                        FpOpcode::FCVT_W_S
-                    },
+                    FpOpcode::fcvt_f2i(mode, is_wu),
                     self.fp_register_as,
                     RV32_REGISTER_AS,
                 )
             } else {
                 (
-                    if is_wu {
-                        FpOpcode::FCVT_S_WU
-                    } else {
-                        FpOpcode::FCVT_S_W
-                    },
+                    FpOpcode::fcvt_i2f(mode, is_wu),
                     RV32_REGISTER_AS,
                     self.fp_register_as,
                 )
@@ -337,9 +334,7 @@ impl<F: PrimeField32> TranspilerExtension<F> for Rv32FTranspilerExtension {
 
         // Arithmetic instructions: only RNE and DYN (treated as RNE) are supported.
         if rm != RM_RNE && rm != RM_DYN {
-            return Some(TranspilerOutput::one_to_one(
-                openvm_transpiler::util::unimp(),
-            ));
+            return Some(unimp_rounding_mode(instruction_u32, rm));
         }
 
         let opcode_out = match funct7 {

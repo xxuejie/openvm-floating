@@ -106,30 +106,30 @@ fn expected_decode(insn: u32) -> Option<Option<FpOpcode>> {
                 None
             }
         }
-        FCVT_W_S_FUNCT7 => {
-            // AIR always truncates: RTZ only (DYN/RNE rejected).
-            let ok = rm == RM_RTZ;
-            match rs2 {
-                FCVT_RS2_W => Some(if ok { Some(FpOpcode::FCVT_W_S) } else { None }),
-                FCVT_RS2_WU => Some(if ok { Some(FpOpcode::FCVT_WU_S) } else { None }),
+        // Conversions: every static mode has an opcode; DYN selects frm,
+        // fixed to RNE by the psABI; the reserved encodings 101/110 are UNIMP.
+        FCVT_W_S_FUNCT7 | FCVT_S_W_FUNCT7 => {
+            let is_wu = match rs2 {
+                FCVT_RS2_W => false,
+                FCVT_RS2_WU => true,
+                _ => return None, // fcvt.l.* are RV64-only
+            };
+            let mode = match rm {
+                RM_RNE | RM_DYN => Some(RoundingMode::Rne),
+                RM_RTZ => Some(RoundingMode::Rtz),
+                RM_RDN => Some(RoundingMode::Rdn),
+                RM_RUP => Some(RoundingMode::Rup),
+                RM_RMM => Some(RoundingMode::Rmm),
                 _ => None,
-            }
-        }
-        FCVT_S_W_FUNCT7 => {
-            // AIR implements RNE; DYN treated as RNE.
-            match rs2 {
-                FCVT_RS2_W => Some(if rm_ok(rm) {
-                    Some(FpOpcode::FCVT_S_W)
+            };
+            Some(match mode {
+                Some(mode) => Some(if funct7 == FCVT_W_S_FUNCT7 {
+                    FpOpcode::fcvt_f2i(mode, is_wu)
                 } else {
-                    None
+                    FpOpcode::fcvt_i2f(mode, is_wu)
                 }),
-                FCVT_RS2_WU => Some(if rm_ok(rm) {
-                    Some(FpOpcode::FCVT_S_WU)
-                } else {
-                    None
-                }),
-                _ => None,
-            }
+                None => None,
+            })
         }
         _ => None,
     }

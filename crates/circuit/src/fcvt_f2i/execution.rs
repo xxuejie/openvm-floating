@@ -3,10 +3,11 @@ use std::borrow::{Borrow, BorrowMut};
 use openvm_circuit::{arch::*, system::memory::online::GuestMemory};
 use openvm_circuit_primitives_derive::AlignedBytesBorrow;
 use openvm_instructions::{instruction::Instruction, program::DEFAULT_PC_STEP, LocalOpcode};
+use openvm_rv32f_guest::RoundingMode;
 use openvm_rv32f_transpiler::FpOpcode;
 use openvm_stark_backend::p3_field::PrimeField32;
 
-use crate::fcvt_f2i::{fcvt_f2i_result, opcode_is_wu, FcvtF2IExecutor};
+use crate::fcvt_f2i::{fcvt_f2i_result, opcode_info, FcvtF2IExecutor};
 
 #[derive(AlignedBytesBorrow, Clone)]
 #[repr(C)]
@@ -16,6 +17,7 @@ struct FcvtF2IPreCompute {
     read_as: u8,
     write_as: u8,
     is_wu: u8,
+    mode: RoundingMode,
 }
 
 impl<A> FcvtF2IExecutor<A> {
@@ -26,7 +28,7 @@ impl<A> FcvtF2IExecutor<A> {
         data: &mut FcvtF2IPreCompute,
     ) -> Result<(), StaticProgramError> {
         let local = inst.opcode.local_opcode_idx(self.offset);
-        let is_wu = opcode_is_wu(FpOpcode::from_usize(local))
+        let (is_wu, mode) = opcode_info(FpOpcode::from_usize(local))
             .ok_or(StaticProgramError::InvalidInstruction(pc))?;
         *data = FcvtF2IPreCompute {
             a: inst.a.as_canonical_u32() as u8,
@@ -34,6 +36,7 @@ impl<A> FcvtF2IExecutor<A> {
             read_as: self.read_as as u8,
             write_as: self.write_as as u8,
             is_wu: is_wu as u8,
+            mode,
         };
         Ok(())
     }
@@ -108,7 +111,11 @@ unsafe fn execute_fcvt_f2i_core<F: PrimeField32, CTX: ExecutionCtxTrait>(
     exec_state: &mut VmExecState<F, GuestMemory, CTX>,
 ) {
     let rs1: [u8; 4] = exec_state.vm_read(pre_compute.read_as as u32, pre_compute.b as u32);
-    let result = fcvt_f2i_result(u32::from_le_bytes(rs1), pre_compute.is_wu != 0);
+    let result = fcvt_f2i_result(
+        u32::from_le_bytes(rs1),
+        pre_compute.is_wu != 0,
+        pre_compute.mode,
+    );
     exec_state.vm_write(
         pre_compute.write_as as u32,
         pre_compute.a as u32,
