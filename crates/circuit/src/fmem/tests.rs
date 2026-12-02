@@ -46,6 +46,7 @@ mod harness_tests {
         let executor = FmemExecutor::new(
             Rv32FpMemAdapterExecutor::new(FP_AS, POINTER_MAX_BITS),
             FpOpcode::CLASS_OFFSET,
+            POINTER_MAX_BITS,
         );
         let chip = Rv32FmemChip::<F>::new(
             FmemFiller::new(

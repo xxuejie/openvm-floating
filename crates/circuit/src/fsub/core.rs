@@ -170,6 +170,8 @@ pub struct FsubCoreCols<T> {
     pub rc1: T,      // rounding carry out of mantissa byte 1
     pub rc2: T,      // rounding carry out of mantissa top 7 bits (into exponent)
     pub rc2_rem: T,  // (norm_sig[3]-128 + rc1) mod 128
+    pub sh_m0: T,    // shallow path: rounded mantissa byte 0 = (norm_sig[1] + round_up) mod 256
+    pub sh_m1: T,    // shallow path: rounded mantissa byte 1 = (norm_sig[2] + rc0) mod 256
     pub r_exp_lo: T, // bit 0 of result exponent field
     pub r_exp_hi: T, // bits [7:1] of result exponent field
     pub r_exp_hi_zero_inv: T,
@@ -311,6 +313,13 @@ where
                 .range_check(cols.result[i].into(), LIMB_BITS)
                 .eval(builder, cols.is_valid.into());
         }
+        // Pin the (lo, hi) split of the result exponent explicitly (the 8-bit
+        // result byte RCs already imply it; this makes gate-level corruption
+        // tests see it too, matching fma / fmul).
+        builder.assert_bool(cols.r_exp_lo);
+        self.range_bus
+            .range_check(cols.r_exp_hi.into(), 7)
+            .eval(builder, cols.is_valid.into());
 
         // ── Phase 2: Classification (stored as columns, fdiv-style) ──────────
         let one = AB::Expr::ONE;
@@ -961,15 +970,32 @@ impl FsubCoreAir {
         builder.assert_eq(cols.s_sub_result, s_shallow * cols.sh_is_sub);
         builder.assert_bool(cols.s_sub_result);
 
-        // Normal result: tie mantissa bytes to the rounded significand.
-        builder.when(cols.s_normal).assert_eq(
-            cols.result[0] + cols.rc0 * f256,
+        // Rounding carry chain over the low two mantissa bytes. Pinned on the
+        // whole non-subnormal shallow path (normal AND overflow results) via
+        // the rounded byte columns sh_m0/sh_m1: gating these on s_normal alone
+        // would leave rc0/rc1 free on s_overflow rows, where rc1 feeds rc2 and
+        // a forged rc1 = 1 (with top7 = 0x7F) turns a finite result into inf.
+        let s_norm_or_ovf = cols.s_normal + cols.s_overflow;
+        builder.when(s_norm_or_ovf.clone()).assert_eq(
+            cols.sh_m0 + cols.rc0 * f256,
             cols.norm_sig[1] + cols.round_up,
         );
-        builder.when(cols.s_normal).assert_eq(
-            cols.result[1] + cols.rc1 * f256,
-            cols.norm_sig[2] + cols.rc0,
-        );
+        builder
+            .when(s_norm_or_ovf.clone())
+            .assert_eq(cols.sh_m1 + cols.rc1 * f256, cols.norm_sig[2] + cols.rc0);
+        self.range_bus
+            .range_check(cols.sh_m0.into(), LIMB_BITS)
+            .eval(builder, s_norm_or_ovf.clone());
+        self.range_bus
+            .range_check(cols.sh_m1.into(), LIMB_BITS)
+            .eval(builder, s_norm_or_ovf);
+        // Normal result: the mantissa bytes are the rounded significand bytes.
+        builder
+            .when(cols.s_normal)
+            .assert_eq(cols.result[0], cols.sh_m0);
+        builder
+            .when(cols.s_normal)
+            .assert_eq(cols.result[1], cols.sh_m1);
         builder
             .when(cols.s_normal)
             .assert_eq(cols.result[2], cols.rc2_rem + cols.r_exp_lo * f128);
@@ -1105,6 +1131,15 @@ impl FsubCoreAir {
             .when(cols.is_valid)
             .assert_eq(cols.ediff_nz, one.clone() - ediff_is_zero);
         builder.assert_bool(cols.ediff_nz);
+        // Tie-break: the ediff == 0 cancellation path reads the magnitude from
+        // (large_sig, small_sig) assuming large = a, while the result sign is
+        // taken from a_ge_b over (a_sign, b_sign). The ediff equation leaves
+        // a_is_larger free at ediff == 0, so pin it to the tie-break (a) there;
+        // otherwise a_is_larger = 0 with a flipped a_ge_b swaps the magnitude
+        // back and forges the opposite result sign.
+        builder
+            .when(cols.is_valid)
+            .assert_zero((one.clone() - cols.ediff_nz) * (one.clone() - cols.a_is_larger));
         // s_cancel = s_bn AND is_add AND !is_deep.
         builder.assert_eq(
             cols.s_cancel,
@@ -1544,7 +1579,12 @@ where
         let (adapter_row, mut core_row) = unsafe { row_slice.split_at_mut_unchecked(A::WIDTH) };
         self.adapter.fill_trace_row(mem_helper, adapter_row);
 
-        let record: &FsubCoreRecord = unsafe { get_record_from_slice(&mut core_row, ()) };
+        let record: FsubCoreRecord = {
+            // The shared reference must not outlive this block: the row bytes
+            // are handed out as `&mut` columns below (Stacked/Tree Borrows).
+            let record: &FsubCoreRecord = unsafe { get_record_from_slice(&mut core_row, ()) };
+            record.clone()
+        };
         let core_row: &mut FsubCoreCols<F> = core_row.borrow_mut();
 
         let a_bits = u32::from_le_bytes(record.a);
@@ -1870,6 +1910,8 @@ fn fill_fsub_witness<F: PrimeField32>(
                 ediff,
                 range_checker,
             );
+            // Mirrors the AIR's 7-bit range check on r_exp_hi (all valid rows).
+            range_checker.add_count(row.r_exp_hi.as_canonical_u32(), 7);
             row.is_valid = F::ONE;
             return;
         }
@@ -1900,6 +1942,8 @@ fn fill_fsub_witness<F: PrimeField32>(
                 F::ZERO
             };
         }
+        // Mirrors the AIR's 7-bit range check on r_exp_hi (all valid rows).
+        range_checker.add_count(row.r_exp_hi.as_canonical_u32(), 7);
         row.is_valid = F::ONE;
         return;
     }
@@ -2099,7 +2143,16 @@ fn fill_fsub_witness<F: PrimeField32>(
     row.sh_ef_max = F::from_bool(r_exp == 255);
     row.s_normal = F::from_bool(s_shallow && !is_sub_sh && r_exp != 255);
     row.s_overflow = F::from_bool(s_shallow && !is_sub_sh && r_exp == 255);
+    // Rounded mantissa bytes for the shallow carry chain (normal + overflow rows).
+    row.sh_m0 = F::from_u32(s0 & 0xFF);
+    row.sh_m1 = F::from_u32(s1 & 0xFF);
+    if s_shallow && !is_sub_sh {
+        range_checker.add_count(s0 & 0xFF, 8);
+        range_checker.add_count(s1 & 0xFF, 8);
+    }
     row.s_sub_result = F::from_bool(s_shallow && is_sub_sh);
+    // Mirrors the AIR's 7-bit range check on r_exp_hi (all valid rows).
+    range_checker.add_count(row.r_exp_hi.as_canonical_u32(), 7);
     row.is_valid = F::ONE;
 }
 
@@ -2126,6 +2179,8 @@ fn zero_finite_columns<F: PrimeField32>(row: &mut FsubCoreCols<F>) {
     row.rc1 = F::ZERO;
     row.rc2 = F::ZERO;
     row.rc2_rem = F::ZERO;
+    row.sh_m0 = F::ZERO;
+    row.sh_m1 = F::ZERO;
     row.r_exp_lo = F::ZERO;
     row.r_exp_hi = F::ZERO;
     row.r_exp_hi_zero_inv = F::ZERO;
@@ -3091,5 +3146,155 @@ mod finite_sub_tests {
                 &format!("fsub a={a:08x} b={b:08x}"),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod ediff0_tie_break_tests {
+    use super::*;
+    use crate::test_utils::NumericBuilder;
+    use openvm_circuit_primitives::var_range::{
+        SharedVariableRangeCheckerChip, VariableRangeCheckerBus, VariableRangeCheckerChip,
+    };
+    use openvm_stark_sdk::p3_baby_bear::BabyBear;
+    use std::sync::Arc;
+
+    type F = BabyBear;
+
+    fn rc() -> SharedVariableRangeCheckerChip {
+        Arc::new(VariableRangeCheckerChip::new(VariableRangeCheckerBus::new(
+            0, 16,
+        )))
+    }
+
+    fn full(row: &FsubCoreCols<F>) -> (NumericBuilder<F>, NumericBuilder<F>) {
+        let air = FsubCoreAir::new(VariableRangeCheckerBus::new(0, 16), 0);
+        let mut sub = NumericBuilder::new(vec![]);
+        air.eval_finite_sub(&mut sub, row);
+        let mut cancel = NumericBuilder::new(vec![]);
+        air.eval_finite_cancel(&mut cancel, row);
+        (sub, cancel)
+    }
+
+    /// Same tie-break forgery as in fadd: 3.0 - 2.0 -> -1.0 via a_is_larger = 0
+    /// and a flipped a_ge_b at ediff == 0.
+    #[test]
+    fn ediff0_is_larger_swap_forgery_rejected() {
+        let a = 3.0f32.to_bits();
+        let b = 2.0f32.to_bits();
+        let mut row = FsubCoreCols::<F>::default();
+        fill_fsub_witness(&mut row, a, b, fsub_s(a, b), &rc());
+        let (sub, cancel) = full(&row);
+        assert!(
+            sub.ok() && cancel.ok(),
+            "honest: {:?} {:?}",
+            sub.failures,
+            cancel.failures
+        );
+        assert_eq!(row.result_sign, F::ZERO);
+
+        let (ls, ss) = (row.large_sig, row.small_sig);
+        row.large_sig = ss;
+        row.small_sig = ls;
+        row.a_is_larger = F::ZERO;
+        row.a_ge_b = F::ZERO;
+        let lsum = (ss[0] + ss[1] + ss[2]).as_canonical_u32();
+        row.large_pow2 = F::from_bool(lsum == 128);
+        row.large_pow2_inv = if lsum == 128 {
+            F::ZERO
+        } else {
+            F::from_u32(128 - lsum).try_inverse().unwrap()
+        };
+        let se = (ls[0] + ls[1] + ls[2]).as_canonical_u32() - 128;
+        row.small_ext = F::from_bool(se != 0);
+        row.small_ext_inv = if se != 0 {
+            F::from_u32(se).try_inverse().unwrap()
+        } else {
+            F::ZERO
+        };
+        for k in 1..4 {
+            row.align.x[k] = row.small_sig[k - 1];
+        }
+        for k in 0..3 {
+            row.cancel_align.x[3 + k] = row.small_sig[k];
+            row.cancel_align.y[3 + k] = row.small_sig[k];
+        }
+        row.result_sign = F::ONE;
+        let forged = (-1.0f32).to_bits();
+        for i in 0..4 {
+            row.result[i] = F::from_u32((forged >> (i * 8)) & 0xFF);
+        }
+        let (sub, cancel) = full(&row);
+        assert!(
+            !(sub.ok() && cancel.ok()),
+            "ediff == 0 sign forgery accepted: {:?} {:?}",
+            sub.failures,
+            cancel.failures
+        );
+    }
+}
+
+#[cfg(test)]
+mod overflow_forgery_tests {
+    use super::*;
+    use crate::test_utils::NumericBuilder;
+    use openvm_circuit_primitives::var_range::{
+        SharedVariableRangeCheckerChip, VariableRangeCheckerBus, VariableRangeCheckerChip,
+    };
+    use openvm_stark_sdk::p3_baby_bear::BabyBear;
+    use std::sync::Arc;
+
+    type F = BabyBear;
+
+    fn rc() -> SharedVariableRangeCheckerChip {
+        Arc::new(VariableRangeCheckerChip::new(VariableRangeCheckerBus::new(
+            0, 16,
+        )))
+    }
+
+    fn full(row: &FsubCoreCols<F>) -> (NumericBuilder<F>, NumericBuilder<F>) {
+        let air = FsubCoreAir::new(VariableRangeCheckerBus::new(0, 16), 0);
+        let mut a = NumericBuilder::new(vec![]);
+        air.eval_finite_sub(&mut a, row);
+        let mut c = NumericBuilder::new(vec![]);
+        air.eval_finite_cancel(&mut c, row);
+        (a, c)
+    }
+    fn all_ok(r: &(NumericBuilder<F>, NumericBuilder<F>)) -> bool {
+        r.0.ok() && r.1.ok()
+    }
+
+    /// Same as the fadd case: 0x7F7E0000 - (-0x7B800000) = 0x7F7F0000 forged to
+    /// +inf through rc1 = 1 -> rc2 = 1 -> s_overflow.
+    #[test]
+    fn rc1_overflow_forgery_rejected() {
+        let a = 0x7F7E0000u32;
+        let b = (-2.0f32.powi(120)).to_bits();
+        let r = fsub_s(a, b);
+        assert_eq!(r, 0x7F7F0000);
+        let mut row = FsubCoreCols::<F>::default();
+        fill_fsub_witness(&mut row, a, b, r, &rc());
+        assert!(all_ok(&full(&row)), "honest: {:?}", full(&row).0.failures);
+        assert_eq!(row.sh_base_exp.as_canonical_u32(), 254);
+
+        row.rc1 = F::ONE;
+        row.rc2 = F::ONE;
+        row.rc2_rem = F::ZERO;
+        row.r_exp_lo = F::ONE;
+        row.sh_ef_max = F::ONE;
+        row.s_normal = F::ZERO;
+        row.s_overflow = F::ONE;
+        row.result_exp = F::from_u32(255);
+        let inf = f32::INFINITY.to_bits();
+        for i in 0..4 {
+            row.result[i] = F::from_u32((inf >> (i * 8)) & 0xFF);
+        }
+        let f = full(&row);
+        assert!(
+            !all_ok(&f),
+            "overflow forgery accepted: sub={:?} cancel={:?}",
+            f.0.failures,
+            f.1.failures
+        );
     }
 }

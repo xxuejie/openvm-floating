@@ -119,7 +119,7 @@ impl<F: PrimeField32> VmExecutionExtension<F> for Rv32F {
 
         let pointer_max_bits = inventory.pointer_max_bits();
         let adapter_exec = Rv32FpMemAdapterExecutor::new(self.fp_register_as, pointer_max_bits);
-        let fmem = Rv32FmemExecutor::new(adapter_exec, FpOpcode::CLASS_OFFSET);
+        let fmem = Rv32FmemExecutor::new(adapter_exec, FpOpcode::CLASS_OFFSET, pointer_max_bits);
         inventory.add_executor(
             fmem,
             [FpOpcode::FLW.global_opcode(), FpOpcode::FSW.global_opcode()],

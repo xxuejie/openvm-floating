@@ -222,7 +222,7 @@ impl<AB: InteractionBuilder> VmAdapterAir<AB> for Rv32FpMemAdapterAir {
 // === Record ===
 
 #[repr(C)]
-#[derive(AlignedBytesBorrow, Debug)]
+#[derive(AlignedBytesBorrow, Debug, Clone)]
 pub struct Rv32FpMemAdapterRecord {
     pub from_pc: u32,
     pub from_timestamp: u32,

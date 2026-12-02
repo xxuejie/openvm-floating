@@ -17,7 +17,11 @@ struct FcvtF2IPreCompute {
     read_as: u8,
     write_as: u8,
     is_wu: u8,
-    mode: RoundingMode,
+    /// `RoundingMode` discriminant. Kept as a plain `u8` because the buffer
+    /// is borrowed from uninitialized memory (`AlignedBuf::uninit`) before
+    /// `pre_compute` writes it; a niche enum there would be UB on creation
+    /// of the `&mut` reference.
+    mode: u8,
 }
 
 impl<A> FcvtF2IExecutor<A> {
@@ -36,7 +40,7 @@ impl<A> FcvtF2IExecutor<A> {
             read_as: self.read_as as u8,
             write_as: self.write_as as u8,
             is_wu: is_wu as u8,
-            mode,
+            mode: mode.rm(),
         };
         Ok(())
     }
@@ -114,7 +118,7 @@ unsafe fn execute_fcvt_f2i_core<F: PrimeField32, CTX: ExecutionCtxTrait>(
     let result = fcvt_f2i_result(
         u32::from_le_bytes(rs1),
         pre_compute.is_wu != 0,
-        pre_compute.mode,
+        RoundingMode::from_rm(pre_compute.mode).expect("validated in pre_compute"),
     );
     exec_state.vm_write(
         pre_compute.write_as as u32,

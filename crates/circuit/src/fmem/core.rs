@@ -68,6 +68,10 @@ where
         builder
             .when(cols.is_valid)
             .assert_one(cols.flw_flag + cols.fsw_flag);
+        // Padding rows carry no opcode flags (documented `flags <= is_valid`).
+        builder
+            .when(AB::Expr::ONE - cols.is_valid)
+            .assert_zero(cols.flw_flag + cols.fsw_flag);
 
         // The adapter moves the value between AS 2 and the FP file: reads[0]
         // (the value) and writes[0] are both `data`.
@@ -104,6 +108,9 @@ pub struct FmemCoreRecord {
 pub struct FmemExecutor<A> {
     adapter: A,
     pub offset: usize,
+    /// Guest address-space size bound; the interpreter checks memory pointers
+    /// against it before the unchecked `GuestMemory` access, like the preflight.
+    pub pointer_max_bits: usize,
 }
 
 impl<A, F, RA> PreflightExecutor<F, RA> for FmemExecutor<A>

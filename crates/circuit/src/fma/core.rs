@@ -188,6 +188,9 @@ pub struct FmaCoreCols<T> {
     pub product: [T; 6],
     pub is_high: T,
     pub p5_lo: T,
+    /// Carries of the !is_high left shift (norm_prod = product << 1), one per
+    /// byte; the top one must be zero.
+    pub lshift_carry: [T; PROD_LIMBS],
     pub norm_prod: [T; 6],
 
     // === Phase 2: addend alignment ===
@@ -206,6 +209,10 @@ pub struct FmaCoreCols<T> {
     /// Inverse of raw_work[6] when nonzero (is-zero pin for add_overflow).
     pub raw6_inv: T,
     pub work_lo: [T; 7],
+    /// add_overflow AND work_lo[0]: the bit dropped by the add-overflow right
+    /// shift. It sits half a working unit below norm_work[0], i.e. strictly
+    /// below the guard, so it is sticky content for the rounding decision.
+    pub dropped: T,
     pub cancel_lshift: T,
     pub cancel_shln: ShlnCols<T, 7>,
     pub norm_work: [T; 7],
@@ -250,6 +257,7 @@ pub struct FmaCoreCols<T> {
     pub sub_shrn: ShrnCols<T, 7>,
     pub sub_lsb: T,
     pub sub_hi7: T,
+    pub sub_st_nc: T, // subnormal path: gadget sticky OR align_loss (same-sign); degree-1 intermediate
     pub sub_eff_sticky: T,
     pub sub_lsb_ok: T,
     pub sub_round_up: T,
@@ -494,7 +502,11 @@ where
             cols.prod_nan,
             cols.a_inf * cols.b_zero + cols.b_inf * cols.a_zero,
         );
-        builder.assert_eq(cols.nan_sel, cols.any_nan + cols.prod_nan);
+        // Boolean OR: inf * 0 + NaN is both any_nan and prod_nan.
+        builder.assert_eq(
+            cols.nan_sel,
+            cols.any_nan + cols.prod_nan - cols.any_nan * cols.prod_nan,
+        );
         builder.assert_eq(
             cols.prod_inf,
             cols.a_inf + cols.b_inf - cols.a_inf * cols.b_inf,
@@ -520,7 +532,11 @@ where
             cols.inf_conflict,
             cols.prod_inf * cols.c_inf * cols.sign_diff,
         );
-        builder.assert_eq(cols.canon_sel, cols.nan_sel + cols.inf_conflict);
+        // Boolean OR: (+inf) * 0 + (-inf), or (+inf) * NaN + (-inf), is both.
+        builder.assert_eq(
+            cols.canon_sel,
+            cols.nan_sel + cols.inf_conflict - cols.nan_sel * cols.inf_conflict,
+        );
         builder.assert_eq(
             cols.is_special,
             cols.nan_sel
@@ -821,31 +837,46 @@ impl FmaCoreAir {
             .when(s)
             .when(one.clone() - cols.is_high)
             .assert_eq(cols.product[5], cols.p5_lo + f64);
+        // Width-exact: 7 bits under is_high, 6 bits under !is_high (bit 46 set,
+        // bit 47 clear). A 7-bit check on both let product[5] in [128, 191]
+        // claim !is_high.
+        let p5_bits: AB::Expr = AB::Expr::from_usize(6) + cols.is_high.into();
         self.range_bus
-            .range_check(cols.p5_lo.into(), 7)
+            .send(cols.p5_lo.into(), p5_bits)
             .eval(builder, s.into());
 
-        // norm_prod = is_high ? product : product << 1.
-        let mut shift_carry = AB::Expr::ZERO;
+        // norm_prod = is_high ? product : product << 1, with an explicit
+        // boolean carry chain. (An expression-valued carry makes the byte
+        // equation a tautology; only the final carry stays, i.e. N = 2P mod p
+        // over 48-bit values, which admits N = 2P + k*p with in-range bytes.)
+        let not_high = one.clone() - cols.is_high;
         for i in 0..PROD_LIMBS {
-            // is_high: norm_prod[i] = product[i].
+            builder.assert_bool(cols.lshift_carry[i]);
+            // is_high: norm_prod[i] = product[i]; carries unused.
             builder
                 .when(s)
                 .when(cols.is_high)
                 .assert_eq(cols.norm_prod[i], cols.product[i]);
-            // !is_high: norm_prod = product << 1 (carry chain).
-            let shifted = cols.product[i] * f2 + shift_carry.clone();
-            let new_carry = (shifted.clone() - cols.norm_prod[i]) * carry_divide;
             builder
                 .when(s)
-                .when(one.clone() - cols.is_high)
-                .assert_eq(cols.norm_prod[i], shifted - new_carry.clone() * f256);
-            shift_carry = new_carry;
+                .when(cols.is_high)
+                .assert_zero(cols.lshift_carry[i]);
+            // !is_high: norm_prod[i] = 2*product[i] + carry_in - 256*carry[i].
+            let carry_in = if i == 0 {
+                AB::Expr::ZERO
+            } else {
+                cols.lshift_carry[i - 1].into()
+            };
+            builder.when(s).when(not_high.clone()).assert_eq(
+                cols.norm_prod[i] + cols.lshift_carry[i] * f256,
+                cols.product[i] * f2 + carry_in,
+            );
         }
+        // No bit is shifted out of the top byte: bit 47 of product is clear.
         builder
             .when(s)
-            .when(one.clone() - cols.is_high)
-            .assert_zero(shift_carry);
+            .when(not_high.clone())
+            .assert_zero(cols.lshift_carry[PROD_LIMBS - 1]);
 
         // Range-check norm_prod bytes.
         for i in 0..PROD_LIMBS {
@@ -1038,6 +1069,13 @@ impl FmaCoreAir {
         builder
             .when(s)
             .assert_eq(cols.add_overflow, s_add * (one.clone() - rw6_z));
+        // Dropped LSB of the right shift: pinned on every finite row (a free
+        // `dropped` would let a cancel-row tie round up instead of to even).
+        builder
+            .when(s)
+            .assert_eq(cols.dropped, cols.add_overflow * cols.work_lo[0]);
+        builder.when(one.clone() - s).assert_zero(cols.dropped);
+        builder.assert_bool(cols.dropped);
 
         // ── Byte decomposition for add-overflow right-shift ────────────
         for i in 0..7 {
@@ -1240,7 +1278,7 @@ impl FmaCoreAir {
         builder.when(s).assert_zero(cols.norm_work[6]);
 
         // ── Sticky: bits below guard (shared witness) ───────────────────
-        let below = cols.nw2_lo7 + cols.norm_work[1] + cols.norm_work[0];
+        let below = cols.nw2_lo7 + cols.norm_work[1] + cols.norm_work[0] + cols.dropped;
         builder.when(sn).assert_eq(cols.below_guard, below);
         let bg_is_zero = one.clone() - cols.below_guard * cols.below_guard_inv;
         builder.assert_zero(cols.below_guard * bg_is_zero.clone());
@@ -1312,7 +1350,16 @@ impl FmaCoreAir {
         builder
             .when(sn)
             .assert_eq(top7.clone() + cols.rc1, cols.rc2_rem + cols.rc2 * f128);
-        self.range_bus.range_check(top7, 7).eval(builder, sn.into());
+        // The implicit bit is pinned on every finite non-exact-zero row, not
+        // only on s_norm: an under-shifted cancellation (cancel_lshift too
+        // small) otherwise pushes base_exp to >= 255, switches is_ovf on (and
+        // s_norm off), and outputs inf for a finite result while
+        // norm_work[6] == 0 still holds. norm_work is normalized to bit 47 on
+        // the overflow and subnormal rows as well.
+        let s_nez = s * (one.clone() - ez);
+        self.range_bus
+            .range_check(top7, 7)
+            .eval(builder, s_nez.clone());
         self.range_bus
             .range_check(cols.rc2_rem.into(), 7)
             .eval(builder, sn.into());
@@ -1394,11 +1441,16 @@ impl FmaCoreAir {
         self.range_bus
             .range_check(cols.sub_hi7.into(), 7)
             .eval(builder, ss.into());
-        let sub_sticky_expr =
-            cols.sub_shrn.sticky + cols.aloss_nc - cols.sub_shrn.sticky * cols.aloss_nc;
-        builder
-            .when(ss)
-            .assert_eq(cols.sub_eff_sticky, sub_sticky_expr);
+        builder.when(ss).assert_eq(
+            cols.sub_st_nc,
+            cols.sub_shrn.sticky + cols.aloss_nc - cols.sub_shrn.sticky * cols.aloss_nc,
+        );
+        builder.assert_bool(cols.sub_st_nc);
+        // ... OR the bit dropped by the add-overflow shift (exact-tie breaker).
+        builder.when(ss).assert_eq(
+            cols.sub_eff_sticky,
+            cols.sub_st_nc + cols.dropped - cols.sub_st_nc * cols.dropped,
+        );
         builder.assert_bool(cols.sub_eff_sticky);
         builder.when(ss).assert_eq(
             cols.sub_lsb_ok,
@@ -1535,7 +1587,12 @@ where
     fn fill_trace_row(&self, mem_helper: &MemoryAuxColsFactory<F>, row_slice: &mut [F]) {
         let (adapter_row, mut core_row) = unsafe { row_slice.split_at_mut_unchecked(A::WIDTH) };
         self.adapter.fill_trace_row(mem_helper, adapter_row);
-        let record: &FmaCoreRecord = unsafe { get_record_from_slice(&mut core_row, ()) };
+        let record: FmaCoreRecord = {
+            // The shared reference must not outlive this block: the row bytes
+            // are handed out as `&mut` columns below (Stacked/Tree Borrows).
+            let record: &FmaCoreRecord = unsafe { get_record_from_slice(&mut core_row, ()) };
+            record.clone()
+        };
         let core_row: &mut FmaCoreCols<F> = core_row.borrow_mut();
         let a_bits = u32::from_le_bytes(record.a);
         let b_bits = u32::from_le_bytes(record.b);
@@ -1824,6 +1881,7 @@ fn zero_finite_columns<F: PrimeField32>(row: &mut FmaCoreCols<F>) {
     }
     row.is_high = F::ZERO;
     row.p5_lo = F::ZERO;
+    row.lshift_carry = [F::ZERO; PROD_LIMBS];
     row.ediff = F::ZERO;
     row.c_is_larger = F::ZERO;
     row.is_deep = F::ZERO;
@@ -1840,6 +1898,7 @@ fn zero_finite_columns<F: PrimeField32>(row: &mut FmaCoreCols<F>) {
         row.work_cb[i] = F::ZERO;
     }
     row.add_overflow = F::ZERO;
+    row.dropped = F::ZERO;
     row.raw6_inv = F::ZERO;
     row.cancel_lshift = F::ZERO;
     row.cancel_shln = ShlnCols::<F, 7>::default();
@@ -1880,6 +1939,7 @@ fn zero_finite_columns<F: PrimeField32>(row: &mut FmaCoreCols<F>) {
     row.sub_shrn = ShrnCols::<F, 7>::default();
     row.sub_lsb = F::ZERO;
     row.sub_hi7 = F::ZERO;
+    row.sub_st_nc = F::ZERO;
     row.sub_eff_sticky = F::ZERO;
     row.sub_lsb_ok = F::ZERO;
     row.sub_round_up = F::ZERO;
@@ -1977,15 +2037,26 @@ fn fill_finite_product<F: PrimeField32>(
         0
     };
     row.p5_lo = F::from_u32(p5_lo);
-    range_checker.add_count(p5_lo, 7);
+    range_checker.add_count(p5_lo, if is_high { 7 } else { 6 });
 
-    // norm_prod = is_high ? product : product << 1.
+    // norm_prod = is_high ? product : product << 1 (carry out of byte i = product[i] >> 7).
     let norm = if is_high { prod } else { prod << 1 };
     let norm_bytes: [u32; 6] = core::array::from_fn(|i| ((norm >> (i * 8)) & 0xFF) as u32);
     for (i, &nb) in norm_bytes.iter().enumerate() {
         row.norm_prod[i] = F::from_u32(nb);
         range_checker.add_count(norm_bytes[i], 8);
+        row.lshift_carry[i] = if is_high {
+            F::ZERO
+        } else {
+            F::from_u32(prod_bytes[i] >> 7)
+        };
+        if !is_high {
+            let expect =
+                ((prod_bytes[i] << 1) | if i == 0 { 0 } else { prod_bytes[i - 1] >> 7 }) & 0xFF;
+            debug_assert_eq!(nb, expect);
+        }
     }
+    debug_assert!(is_high || prod_bytes[5] >> 7 == 0);
 
     // c_sig construction (for Phase 2 alignment). c = +-0 has no implicit bit.
     let c_zero_v = c_exp == 0 && c_mant == 0;
@@ -2295,8 +2366,14 @@ fn fill_finite_product<F: PrimeField32>(
         range_checker.add_count(norm_bytes[3] >> 1, 7);
     }
 
-    // Sticky: bits below guard.
-    let below = nw2_lo7 + norm_bytes[1] + norm_bytes[0];
+    // Bit dropped by the add-overflow right shift (half a working unit below
+    // norm_work[0]): sticky content for both rounding paths.
+    let dropped = add_overflow_val == 1 && (raw_bytes[0] & 1) == 1;
+    row.dropped = F::from_bool(dropped);
+    debug_assert_eq!(row.work_lo[0], F::from_u32(raw_bytes[0] & 1));
+
+    // Sticky: bits below guard (incl. the dropped bit).
+    let below = nw2_lo7 + norm_bytes[1] + norm_bytes[0] + dropped as u32;
     row.below_guard = F::from_u32(below);
     let bg_nz = below != 0;
     row.below_guard_nz = F::from_bool(bg_nz);
@@ -2338,6 +2415,13 @@ fn fill_finite_product<F: PrimeField32>(
         range_checker.add_count(m0, 8);
         range_checker.add_count(m1, 8);
         range_checker.add_count(rc2_rem, 7);
+    }
+    // Implicit-bit pin on every finite non-exact-zero row (see eval_finite_output).
+    if !is_exact_zero {
+        debug_assert!(
+            norm_bytes[5] >= 128,
+            "fma norm_work not normalized: {norm_bytes:?}"
+        );
         range_checker.add_count(top7, 7);
     }
 
@@ -2394,7 +2478,9 @@ fn fill_finite_product<F: PrimeField32>(
         row.sub_lsb = F::from_u32(sub_lsb);
         row.sub_hi7 = F::from_u32(y[0] >> 1);
         range_checker.add_count(y[0] >> 1, 7);
-        let sub_eff = row.sub_shrn.sticky.as_canonical_u32() != 0 || (align_loss && !sign_diff);
+        let sub_st_nc = row.sub_shrn.sticky.as_canonical_u32() != 0 || (align_loss && !sign_diff);
+        row.sub_st_nc = F::from_bool(sub_st_nc);
+        let sub_eff = sub_st_nc || dropped;
         row.sub_eff_sticky = F::from_bool(sub_eff);
         let sub_lsb_ok = sub_lsb == 1 && !(sign_diff && align_loss);
         row.sub_lsb_ok = F::from_bool(sub_lsb_ok);
@@ -3057,6 +3143,374 @@ mod corruption_sweep_tests {
                 &pinned,
                 &format!("fma {op:?} a={a:08x} b={b:08x} c={c:08x}"),
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod implicit_bit_gate_tests {
+    use super::*;
+    use crate::test_utils::NumericBuilder;
+    use openvm_circuit::arch::{BasicAdapterInterface, MinimalInstruction, VmCoreAir};
+    use openvm_circuit_primitives::is_less_than::IsLtSubAir;
+    use openvm_circuit_primitives::var_range::{
+        SharedVariableRangeCheckerChip, VariableRangeCheckerBus, VariableRangeCheckerChip,
+    };
+    use openvm_stark_sdk::p3_baby_bear::BabyBear;
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+
+    type F = BabyBear;
+    type TestI = BasicAdapterInterface<F, MinimalInstruction<F>, 3, 1, 4, 4>;
+
+    fn rc() -> SharedVariableRangeCheckerChip {
+        Arc::new(VariableRangeCheckerChip::new(VariableRangeCheckerBus::new(
+            0, 16,
+        )))
+    }
+
+    fn gates(buf: &[F]) -> NumericBuilder<F> {
+        let air = FmaCoreAir::new(VariableRangeCheckerBus::new(0, 16), 0);
+        let mut b = NumericBuilder::new(vec![]);
+        VmCoreAir::<NumericBuilder<F>, TestI>::eval(&air, &mut b, buf, F::ZERO);
+        b
+    }
+
+    fn row(a: u32, b: u32, c: u32, chip: &SharedVariableRangeCheckerChip) -> Vec<F> {
+        let mut buf = vec![F::ZERO; FmaCoreCols::<F>::width()];
+        let r = fmadd_result(a, b, c, FmaddOp::Madd);
+        let row: &mut FmaCoreCols<F> = buf.as_mut_slice().borrow_mut();
+        fill_fma_witness(row, a, b, c, FmaddOp::Madd, r, chip);
+        let g = gates(&buf);
+        assert!(g.ok(), "honest {a:08x} {b:08x} {c:08x}: {:?}", g.failures);
+        buf
+    }
+
+    /// The implicit-bit range check (norm_work[5] - 128 in 7 bits) must be
+    /// sent on every finite non-exact-zero row: the filler registers the count
+    /// on overflow and subnormal rows too, so the AIR's bus send (gated on
+    /// `s * (1 - is_exact_zero)`) balances there. Gating it on s_norm let an
+    /// under-shifted cancellation push base_exp to >= 255, switch the row to
+    /// the overflow class, and output inf for the finite 2^127 * 2 - 2^127.
+    #[test]
+    fn implicit_bit_count_registered_on_overflow_and_subnormal_rows() {
+        let cases: [(u32, u32, u32); 3] = [
+            (0x7F000000, 0x40000000, 0xFF000000), // 2^127 * 2 - 2^127 = 2^127 (cancel, normal)
+            (0x7F000000, 0x40800000, 0x00000000), // 2^127 * 4 = inf (overflow)
+            (0x0D800000, 0x0D800000, 0x00000000), // 2^-100 * 2^-100 (subnormal)
+        ];
+        for (a, b, c) in cases {
+            let chip = rc();
+            let buf = row(a, b, c, &chip);
+            let r: &FmaCoreCols<F> = buf.as_slice().borrow();
+            assert_eq!(r.is_valid, F::ONE);
+            let top7 = (r.norm_work[5].as_canonical_u32() - 128) as usize;
+            assert!(top7 < 128);
+            let idx = (1 << 7) + top7 - 1;
+            assert!(
+                chip.count[idx].load(Ordering::Relaxed) > 0,
+                "implicit-bit range check not registered for {a:08x} {b:08x} {c:08x} (s_norm={}, is_ovf={}, is_sub={})",
+                r.s_norm.as_canonical_u32(),
+                r.is_ovf.as_canonical_u32(),
+                r.is_sub.as_canonical_u32()
+            );
+        }
+    }
+
+    /// The under-shift forgery itself (cancel_lshift = 0 with a re-derived
+    /// Shln witness, base_exp = 255, is_ovf = 1, result = inf) is only caught
+    /// by the range-check bus: it passes the gate constraints and leaves
+    /// norm_work[5] - 128 outside 7 bits, which is exactly what the bus send
+    /// above rejects at the STARK level (NumericBuilder ignores bus sends).
+    #[test]
+    fn cancel_undershift_forgery_leaves_the_implicit_bit_range() {
+        let (a, b, c) = (0x7F000000u32, 0x40000000u32, 0xFF000000u32);
+        let chip = rc();
+        let mut buf = row(a, b, c, &chip);
+        let lshift = {
+            let r: &FmaCoreCols<F> = buf.as_slice().borrow();
+            r.cancel_lshift.as_canonical_u32()
+        };
+        assert_eq!(lshift, 1, "this input cancels with a one-bit left shift");
+        let lt10 = IsLtSubAir::new(chip.bus(), 10);
+        {
+            let r: &mut FmaCoreCols<F> = buf.as_mut_slice().borrow_mut();
+            let x = r.cancel_shln.x;
+            let base_exp = r.base_exp.as_canonical_u32() + lshift;
+            r.cancel_lshift = F::ZERO;
+            r.cancel_shln.shift = F::ZERO;
+            r.cancel_shln.limb_shift_marker =
+                [F::ONE, F::ZERO, F::ZERO, F::ZERO, F::ZERO, F::ZERO, F::ZERO];
+            r.cancel_shln.bit_shift_marker = [
+                F::ONE,
+                F::ZERO,
+                F::ZERO,
+                F::ZERO,
+                F::ZERO,
+                F::ZERO,
+                F::ZERO,
+                F::ZERO,
+            ];
+            r.cancel_shln.bit_mult = F::ONE;
+            r.cancel_shln.bit_shift_carry = [F::ZERO; 7];
+            r.cancel_shln.y = x;
+            r.norm_work.copy_from_slice(&x);
+            r.base_exp = F::from_u32(base_exp);
+            assert_eq!(base_exp, 255);
+            r.is_ovf = F::ONE;
+            r.is_sub = F::ZERO;
+            r.s_norm = F::ZERO;
+            lt10.generate_subrow(
+                (chip.as_ref(), 510u32, base_exp + 256),
+                (&mut r.ovf_lt_decomp, &mut r.is_ovf),
+            );
+            lt10.generate_subrow(
+                (chip.as_ref(), base_exp + 256, 257u32),
+                (&mut r.sub_lt_decomp, &mut r.is_sub),
+            );
+            let inf = f32::INFINITY.to_bits();
+            for i in 0..4 {
+                r.result[i] = F::from_u32((inf >> (i * 8)) & 0xFF);
+            }
+            // The forged top7 leaves the 7-bit range the bus checks.
+            let top7 = r.norm_work[5] - F::from_u32(128);
+            assert!(top7.as_canonical_u32() >= 128);
+        }
+        let g = gates(&buf);
+        assert!(
+            g.ok(),
+            "gate constraints alone do not see the forgery: {:?}",
+            g.failures
+        );
+    }
+}
+
+#[cfg(test)]
+mod dropped_bit_tests {
+    use super::*;
+    use crate::test_utils::NumericBuilder;
+    use openvm_circuit::arch::{BasicAdapterInterface, MinimalInstruction, VmCoreAir};
+    use openvm_circuit_primitives::var_range::{
+        SharedVariableRangeCheckerChip, VariableRangeCheckerBus, VariableRangeCheckerChip,
+    };
+    use openvm_stark_sdk::p3_baby_bear::BabyBear;
+    use std::{borrow::BorrowMut, sync::Arc};
+
+    type F = BabyBear;
+    type TestI = BasicAdapterInterface<F, MinimalInstruction<F>, 3, 1, 4, 4>;
+
+    fn rc() -> SharedVariableRangeCheckerChip {
+        Arc::new(VariableRangeCheckerChip::new(VariableRangeCheckerBus::new(
+            0, 16,
+        )))
+    }
+
+    fn gates(buf: &[F]) -> NumericBuilder<F> {
+        let air = FmaCoreAir::new(VariableRangeCheckerBus::new(0, 16), 0);
+        let mut b = NumericBuilder::new(vec![]);
+        VmCoreAir::<NumericBuilder<F>, TestI>::eval(&air, &mut b, buf, F::ZERO);
+        b
+    }
+
+    /// The add-overflow right shift drops work_lo[0], half a working unit below
+    /// norm_work[0]. On an exact tie (below = 0, align_loss = 0, even lsb) that
+    /// bit makes the value a midpoint-plus-epsilon, so RNE must round up; the
+    /// filler's result must equal the native fmadd on such inputs and the AIR
+    /// must pin `dropped` (zeroing it must be rejected).
+    #[test]
+    fn dropped_bit_breaks_exact_ties_upward() {
+        let cases = [
+            (0x3FFFFFFFu32, 0x3FFFFFFFu32, 0x40000003u32, 0x40C00001u32), // normal path
+            (0x1F7FFFFF, 0x1FFFFFFF, 0x00200001, 0x00600001),             // subnormal path
+        ];
+        for (a, b, c, expected) in cases {
+            assert_eq!(fmadd_result(a, b, c, FmaddOp::Madd), expected);
+            let chip = rc();
+            let mut buf = vec![F::ZERO; FmaCoreCols::<F>::width()];
+            {
+                let row: &mut FmaCoreCols<F> = buf.as_mut_slice().borrow_mut();
+                fill_fma_witness(row, a, b, c, FmaddOp::Madd, expected, &chip);
+                assert_eq!(row.add_overflow, F::ONE);
+                assert_eq!(row.dropped, F::ONE);
+                let got = u32::from_le_bytes(core::array::from_fn(|i| {
+                    row.result[i].as_canonical_u32() as u8
+                }));
+                assert_eq!(got, expected, "witness result for {a:08x} {b:08x} {c:08x}");
+            }
+            let g = gates(&buf);
+            assert!(g.ok(), "honest {a:08x} {b:08x} {c:08x}: {:?}", g.failures);
+            // dropped is pinned to add_overflow * work_lo[0].
+            {
+                let row: &mut FmaCoreCols<F> = buf.as_mut_slice().borrow_mut();
+                row.dropped = F::ZERO;
+            }
+            let g = gates(&buf);
+            assert!(!g.ok(), "dropped = 0 accepted for {a:08x} {b:08x} {c:08x}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod product_normalization_tests {
+    use super::*;
+    use crate::test_utils::NumericBuilder;
+    use openvm_circuit_primitives::var_range::{
+        SharedVariableRangeCheckerChip, VariableRangeCheckerBus, VariableRangeCheckerChip,
+    };
+    use openvm_stark_sdk::p3_baby_bear::BabyBear;
+    use std::{borrow::BorrowMut, sync::Arc};
+
+    type F = BabyBear;
+
+    fn rc() -> SharedVariableRangeCheckerChip {
+        Arc::new(VariableRangeCheckerChip::new(VariableRangeCheckerBus::new(
+            0, 16,
+        )))
+    }
+
+    fn honest(a: u32, b: u32, c: u32) -> (Vec<F>, SharedVariableRangeCheckerChip) {
+        let chip = rc();
+        let mut buf = vec![F::ZERO; FmaCoreCols::<F>::width()];
+        let row: &mut FmaCoreCols<F> = buf.as_mut_slice().borrow_mut();
+        fill_fma_witness(
+            row,
+            a,
+            b,
+            c,
+            FmaddOp::Madd,
+            fmadd_result(a, b, c, FmaddOp::Madd),
+            &chip,
+        );
+        (buf, chip)
+    }
+
+    /// Product phase gates only (the phase also runs alignment / sum-diff).
+    fn product_gates(buf: &[F]) -> NumericBuilder<F> {
+        let air = FmaCoreAir::new(VariableRangeCheckerBus::new(0, 16), 0);
+        let mut b = NumericBuilder::new(vec![]);
+        air.eval_finite_product(&mut b, buf.borrow());
+        b
+    }
+
+    /// The !is_high normalization (product << 1) must be a real byte carry
+    /// chain. With expression-valued carries the byte equations were
+    /// tautologies and only `final carry == 0` remained, i.e. N == 2P (mod p)
+    /// over the 48-bit values: for FMADD(1, 1, 0) the forged norm_prod
+    /// 2P + 2^16 * p = 0xF8_0000_0100_00 has all bytes in range and passes.
+    #[test]
+    fn forged_norm_prod_rejected() {
+        let (mut buf, _) = honest(1.0f32.to_bits(), 1.0f32.to_bits(), 0.0f32.to_bits());
+        {
+            let row: &FmaCoreCols<F> = buf.as_slice().borrow();
+            assert_eq!(row.is_high, F::ZERO);
+            assert_eq!(row.product[5].as_canonical_u32(), 64);
+            assert_eq!(row.norm_prod[5].as_canonical_u32(), 128);
+        }
+        assert!(product_gates(&buf).ok(), "honest product phase");
+
+        let p = F::NEG_ONE.as_canonical_u32() as u64 + 1;
+        let forged = (1u64 << 47) + 65536 * p; // 2P + 2^16 * p
+        let fb: [u32; 6] = core::array::from_fn(|i| ((forged >> (i * 8)) & 0xFF) as u32);
+        assert_eq!(fb, [0x00, 0x00, 0x01, 0x00, 0x00, 0xF8]);
+        {
+            let row: &mut FmaCoreCols<F> = buf.as_mut_slice().borrow_mut();
+            for (i, &b) in fb.iter().enumerate() {
+                row.norm_prod[i] = F::from_u32(b);
+            }
+        }
+        let g = product_gates(&buf);
+        assert!(
+            !g.ok(),
+            "forged norm_prod accepted by the product phase: {:?}",
+            g.failures
+        );
+    }
+
+    /// is_high = 0 with bit 47 of product[5] set (a 7-bit p5_lo used to allow
+    /// product[5] in [128, 191]) must be rejected by the top carry being zero.
+    #[test]
+    fn is_high_spoof_rejected() {
+        // 3 * 3 = 9: product[5] = 0x90 (bit 47 set) with is_high = 1 honestly.
+        let (mut buf, _) = honest(3.0f32.to_bits(), 3.0f32.to_bits(), 0.0f32.to_bits());
+        {
+            let row: &FmaCoreCols<F> = buf.as_slice().borrow();
+            assert_eq!(row.is_high, F::ONE);
+            assert!(row.product[5].as_canonical_u32() >= 128);
+        }
+        assert!(product_gates(&buf).ok());
+        let chip = rc();
+        {
+            let row: &mut FmaCoreCols<F> = buf.as_mut_slice().borrow_mut();
+            row.is_high = F::ZERO;
+            // product << 1 would overflow the top byte: claim it wraps.
+            for i in 0..6 {
+                let pi = row.product[i].as_canonical_u32();
+                let carry_in = if i == 0 {
+                    0
+                } else {
+                    row.product[i - 1].as_canonical_u32() >> 7
+                };
+                row.norm_prod[i] = F::from_u32(((pi << 1) | carry_in) & 0xFF);
+                row.lshift_carry[i] = F::from_u32(pi >> 7);
+            }
+            row.p5_lo = F::from_u32(row.product[5].as_canonical_u32() - 64);
+            let _ = chip;
+        }
+        let g = product_gates(&buf);
+        assert!(
+            !g.ok(),
+            "is_high = 0 with bit 47 set accepted: {:?}",
+            g.failures
+        );
+    }
+}
+
+#[cfg(test)]
+mod special_overlap_tests {
+    use super::*;
+    use crate::test_utils::NumericBuilder;
+    use openvm_circuit::arch::{BasicAdapterInterface, MinimalInstruction, VmCoreAir};
+    use openvm_circuit_primitives::var_range::{
+        SharedVariableRangeCheckerChip, VariableRangeCheckerBus, VariableRangeCheckerChip,
+    };
+    use openvm_stark_sdk::p3_baby_bear::BabyBear;
+    use std::sync::Arc;
+
+    type F = BabyBear;
+    type TestI = BasicAdapterInterface<F, MinimalInstruction<F>, 3, 1, 4, 4>;
+
+    /// Inputs that trigger two special classes at once (NaN operand and an
+    /// inf*0 product; NaN selection and an inf/inf sign conflict) must yield
+    /// boolean-OR selectors (1), not sums (2), so the honest rows are provable.
+    #[test]
+    fn overlapping_special_classes_are_provable() {
+        let (inf, ninf, zero, nan) = (
+            f32::INFINITY.to_bits(),
+            f32::NEG_INFINITY.to_bits(),
+            0.0f32.to_bits(),
+            0x7FC0_0000u32,
+        );
+        let cases = [
+            (inf, zero, nan),  // any_nan + prod_nan
+            (inf, zero, ninf), // prod_nan + inf_conflict
+            (inf, nan, ninf),  // any_nan + inf_conflict
+            (ninf, zero, nan),
+            (ninf, zero, inf),
+        ];
+        for op in [FmaddOp::Madd, FmaddOp::Msub, FmaddOp::Nmsub, FmaddOp::Nmadd] {
+            for (a, b, c) in cases {
+                let chip: SharedVariableRangeCheckerChip = Arc::new(VariableRangeCheckerChip::new(
+                    VariableRangeCheckerBus::new(0, 16),
+                ));
+                let mut buf = vec![F::ZERO; FmaCoreCols::<F>::width()];
+                let row: &mut FmaCoreCols<F> = buf.as_mut_slice().borrow_mut();
+                fill_fma_witness(row, a, b, c, op, fmadd_result(a, b, c, op), &chip);
+                assert_eq!(row.canon_sel, F::ONE, "{op:?} {a:08x} {b:08x} {c:08x}");
+                let air = FmaCoreAir::new(VariableRangeCheckerBus::new(0, 16), 0);
+                let mut g = NumericBuilder::new(vec![]);
+                VmCoreAir::<NumericBuilder<F>, TestI>::eval(&air, &mut g, &buf, F::ZERO);
+                assert!(g.ok(), "{op:?} {a:08x} {b:08x} {c:08x}: {:?}", g.failures);
+            }
         }
     }
 }

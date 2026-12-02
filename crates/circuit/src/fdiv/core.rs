@@ -123,6 +123,8 @@ pub struct FdivCoreCols<T> {
     pub rc1: T,
     pub rc2: T,
     pub rc2_rem: T,
+    pub sh_m0: T, // rounded mantissa byte 0 = (mant0 + round_up) mod 256 (normal + overflow rows)
+    pub sh_m1: T, // rounded mantissa byte 1 = (mant1 + rc0) mod 256
     pub r_exp_lo: T,
     pub r_exp_hi: T,
     pub result_exp: T,
@@ -241,6 +243,13 @@ where
                 .range_check(cols.result[i].into(), 8)
                 .eval(builder, cols.is_valid.into());
         }
+        // Pin the (lo, hi) split of the result exponent explicitly (the 8-bit
+        // result byte RCs already imply it; this makes gate-level corruption
+        // tests see it too, matching fma / fmul).
+        builder.assert_bool(cols.r_exp_lo);
+        self.range_bus
+            .range_check(cols.r_exp_hi.into(), 7)
+            .eval(builder, cols.is_valid.into());
 
         // ── Classification (per operand: nan / inf / zero) ───────────────
         let mut classify = |exp_lo: AB::Var,
@@ -728,13 +737,31 @@ impl FdivCoreAir {
         builder.assert_bool(cols.rc0);
         builder.assert_bool(cols.rc1);
         builder.assert_bool(cols.rc2);
-        builder.when(cols.s_normal).assert_eq(
-            cols.result[0] + cols.rc0 * f256,
-            mant0.clone() + cols.round_up,
-        );
+        // rc0/rc1 are pinned on the whole non-subnormal path (normal AND
+        // overflow results) via the rounded byte columns sh_m0/sh_m1. Gating
+        // on s_normal alone left them free on s_overflow rows, where rc1 feeds
+        // rc2 and a forged rc1 = 1 (top7 = 0x7F) flips s_overflow on a finite
+        // base_exp = 254 result.
+        let s_norm_or_ovf = cols.s_normal + cols.s_overflow;
+        builder
+            .when(s_norm_or_ovf.clone())
+            .assert_eq(cols.sh_m0 + cols.rc0 * f256, mant0.clone() + cols.round_up);
+        builder
+            .when(s_norm_or_ovf.clone())
+            .assert_eq(cols.sh_m1 + cols.rc1 * f256, mant1.clone() + cols.rc0);
+        self.range_bus
+            .range_check(cols.sh_m0.into(), 8)
+            .eval(builder, s_norm_or_ovf.clone());
+        self.range_bus
+            .range_check(cols.sh_m1.into(), 8)
+            .eval(builder, s_norm_or_ovf);
+        // Normal result: the mantissa bytes are the rounded significand bytes.
         builder
             .when(cols.s_normal)
-            .assert_eq(cols.result[1] + cols.rc1 * f256, mant1.clone() + cols.rc0);
+            .assert_eq(cols.result[0], cols.sh_m0);
+        builder
+            .when(cols.s_normal)
+            .assert_eq(cols.result[1], cols.sh_m1);
         builder
             .when(s)
             .assert_eq(top7.clone() + cols.rc1, cols.rc2_rem + cols.rc2 * f128);
@@ -1012,7 +1039,12 @@ where
     fn fill_trace_row(&self, mem_helper: &MemoryAuxColsFactory<F>, row_slice: &mut [F]) {
         let (adapter_row, mut core_row) = unsafe { row_slice.split_at_mut_unchecked(A::WIDTH) };
         self.adapter.fill_trace_row(mem_helper, adapter_row);
-        let record: &FdivCoreRecord = unsafe { get_record_from_slice(&mut core_row, ()) };
+        let record: FdivCoreRecord = {
+            // The shared reference must not outlive this block: the row bytes
+            // are handed out as `&mut` columns below (Stacked/Tree Borrows).
+            let record: &FdivCoreRecord = unsafe { get_record_from_slice(&mut core_row, ()) };
+            record.clone()
+        };
         let core_row: &mut FdivCoreCols<F> = core_row.borrow_mut();
         let a_bits = u32::from_le_bytes(record.a);
         let b_bits = u32::from_le_bytes(record.b);
@@ -1184,6 +1216,8 @@ fn fill_fdiv_witness<F: PrimeField32>(
         );
     }
 
+    // Mirrors the AIR's 7-bit range check on r_exp_hi (all valid rows).
+    range_checker.add_count(core_row.r_exp_hi.as_canonical_u32(), 7);
     core_row.is_valid = F::ONE;
 }
 
@@ -1235,6 +1269,8 @@ fn zero_finite_columns<F: PrimeField32>(row: &mut FdivCoreCols<F>) {
     row.rc1 = F::ZERO;
     row.rc2 = F::ZERO;
     row.rc2_rem = F::ZERO;
+    row.sh_m0 = F::ZERO;
+    row.sh_m1 = F::ZERO;
     row.result_exp = F::ZERO;
     row.s_normal = F::ZERO;
     row.s_overflow = F::ZERO;
@@ -1466,6 +1502,13 @@ fn fill_finite_div<F: PrimeField32>(
     let s_subnormal = base_exp <= 0;
     row.s_normal = F::from_bool(!is_overflow && !s_subnormal);
     row.s_overflow = F::from_bool(is_overflow);
+    // Rounded mantissa bytes for the carry chain (normal + overflow rows).
+    row.sh_m0 = F::from_u32(s0 & 0xFF);
+    row.sh_m1 = F::from_u32(s1 & 0xFF);
+    if !s_subnormal {
+        range_checker.add_count(s0 & 0xFF, 8);
+        range_checker.add_count(s1 & 0xFF, 8);
+    }
     row.s_subnormal = F::from_bool(s_subnormal);
     let base_exp_b = (base_exp + 256) as u32;
     debug_assert!(base_exp_b < 1024, "fdiv base_exp_b out of range");
@@ -1917,6 +1960,84 @@ mod corruption_sweep_tests {
             !bld.ok(),
             "rc0=1 with result[0]-=256 must be rejected (got ok; failures={:?})",
             bld.failures
+        );
+    }
+}
+
+#[cfg(test)]
+mod overflow_forgery_tests {
+    use super::*;
+    use crate::test_utils::NumericBuilder;
+    use openvm_circuit::arch::{BasicAdapterInterface, MinimalInstruction, VmCoreAir};
+    use openvm_circuit_primitives::is_less_than::IsLtSubAir;
+    use openvm_circuit_primitives::var_range::{
+        SharedVariableRangeCheckerChip, VariableRangeCheckerBus, VariableRangeCheckerChip,
+    };
+    use openvm_stark_sdk::p3_baby_bear::BabyBear;
+    use std::{borrow::BorrowMut, sync::Arc};
+
+    type F = BabyBear;
+    type TestI = BasicAdapterInterface<F, MinimalInstruction<F>, 2, 1, 4, 4>;
+
+    fn rc() -> SharedVariableRangeCheckerChip {
+        Arc::new(VariableRangeCheckerChip::new(VariableRangeCheckerBus::new(
+            0, 16,
+        )))
+    }
+
+    fn full(buf: &[F]) -> NumericBuilder<F> {
+        let air = FdivCoreAir::new(VariableRangeCheckerBus::new(0, 16), 0);
+        let mut b = NumericBuilder::new(vec![]);
+        VmCoreAir::<NumericBuilder<F>, TestI>::eval(&air, &mut b, buf, F::ZERO);
+        b
+    }
+
+    /// rc0/rc1 were only pinned through the result bytes on `s_normal`. On a
+    /// base_exp = 254 row with top7 = 0x7F (f32::MAX / 1.0), a forged rc1 = 1
+    /// (-> rc2 = 1 -> base_exp + rc2 = 255) flips `s_overflow` on and outputs
+    /// inf for a finite result; the prover only has to re-derive the routing
+    /// aux columns. The carry chain must be pinned on the overflow path too.
+    #[test]
+    fn rc1_overflow_forgery_rejected() {
+        let a = f32::MAX.to_bits();
+        let b = 1.0f32.to_bits();
+        let r = fdiv_s(a, b);
+        assert_eq!(r, 0x7F7F_FFFF);
+        let chip = rc();
+        let mut buf = vec![F::ZERO; FdivCoreCols::<F>::width()];
+        {
+            let row: &mut FdivCoreCols<F> = buf.as_mut_slice().borrow_mut();
+            fill_fdiv_witness(row, a, b, r, &chip);
+            assert_eq!(row.rc1.as_canonical_u32(), 0);
+            assert_eq!(row.rc2_rem.as_canonical_u32(), 127);
+        }
+        let honest = full(&buf);
+        assert!(honest.ok(), "honest: {:?}", honest.failures);
+
+        let lt10 = IsLtSubAir::new(chip.bus(), 10);
+        {
+            let row: &mut FdivCoreCols<F> = buf.as_mut_slice().borrow_mut();
+            row.rc1 = F::ONE;
+            row.rc2 = F::ONE;
+            row.rc2_rem = F::ZERO;
+            row.r_exp_lo = F::ONE;
+            row.s_normal = F::ZERO;
+            row.s_overflow = F::ONE;
+            row.result_exp = F::from_u32(255);
+            let inf = f32::INFINITY.to_bits();
+            for i in 0..4 {
+                row.result[i] = F::from_u32((inf >> (i * 8)) & 0xFF);
+            }
+            lt10.generate_subrow(
+                (chip.as_ref(), 510u32, 511u32),
+                (&mut row.route_ovf_decomp, &mut row.s_overflow),
+            );
+        }
+        let forged = full(&buf);
+        assert!(
+            !forged.ok(),
+            "overflow forgery accepted: {:?}",
+            forged.failures
         );
     }
 }

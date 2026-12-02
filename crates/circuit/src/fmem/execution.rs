@@ -16,6 +16,7 @@ struct FmemPreCompute {
     c: u16,
     fp_as: u8,
     is_load: u8,
+    pointer_max_bits: u8,
 }
 
 impl<A> FmemExecutor<A> {
@@ -27,22 +28,29 @@ impl<A> FmemExecutor<A> {
     ) -> Result<(), StaticProgramError> {
         let local = inst.opcode.local_opcode_idx(self.offset);
         let op = FpOpcode::from_usize(local);
-        if !matches!(op, FpOpcode::FLW | FpOpcode::FSW) {
-            return Err(StaticProgramError::InvalidInstruction(pc));
-        }
         // The transpiler encodes: a/b hold the FP register (and base register,
         // in the store's `a` slot), c = low 16 bits of the sign-extended imm,
-        // f = 1 for FSW (store), 0 for FLW (load).
+        // f = 1 for FSW (store), 0 for FLW (load). The AIR pins f to the
+        // opcode; the interpreter must not trust f on its own.
+        let is_load = match op {
+            FpOpcode::FLW => true,
+            FpOpcode::FSW => false,
+            _ => return Err(StaticProgramError::InvalidInstruction(pc)),
+        };
+        if inst.f.is_zero() != is_load {
+            return Err(StaticProgramError::InvalidInstruction(pc));
+        }
         *data = FmemPreCompute {
             a: inst.a.as_canonical_u32() as u8,
             b: inst.b.as_canonical_u32() as u8,
             c: (inst.c.as_canonical_u32() & 0xFFFF) as u16,
-            fp_as: if inst.f.is_zero() {
+            fp_as: if is_load {
                 inst.d.as_canonical_u32() as u8
             } else {
                 inst.e.as_canonical_u32() as u8
             },
-            is_load: inst.f.is_zero() as u8,
+            is_load: is_load as u8,
+            pointer_max_bits: self.pointer_max_bits as u8,
         };
         Ok(())
     }
@@ -127,6 +135,7 @@ unsafe fn execute_fmem_core<F: PrimeField32, CTX: ExecutionCtxTrait>(
     let b = pre_compute.b as u32;
     let imm = sign_extend_imm(pre_compute.c);
     let fp_as = pre_compute.fp_as as u32;
+    let pointer_max_bits = pre_compute.pointer_max_bits as usize;
 
     if pre_compute.is_load == 1 {
         // FLW: base in integer register `b` (AS 1), value from AS 2 at
@@ -137,6 +146,11 @@ unsafe fn execute_fmem_core<F: PrimeField32, CTX: ExecutionCtxTrait>(
         assert!(
             mem_addr.is_multiple_of(4),
             "FLW misaligned address: base 0x{base_addr:x} + imm {imm:#x} = 0x{mem_addr:x}"
+        );
+        // Same bound as the preflight / AIR, before the unchecked guest read.
+        assert!(
+            (mem_addr as u64) < (1u64 << pointer_max_bits),
+            "FLW mem_ptr {mem_addr:#x} >= 2^{pointer_max_bits}"
         );
         let data: [u8; 4] = exec_state.vm_read(2, mem_addr);
         exec_state.vm_write(fp_as, a, &data);
@@ -149,6 +163,10 @@ unsafe fn execute_fmem_core<F: PrimeField32, CTX: ExecutionCtxTrait>(
         assert!(
             mem_addr.is_multiple_of(4),
             "FSW misaligned address: base 0x{base_addr:x} + imm {imm:#x} = 0x{mem_addr:x}"
+        );
+        assert!(
+            (mem_addr as u64) < (1u64 << pointer_max_bits),
+            "FSW mem_ptr {mem_addr:#x} >= 2^{pointer_max_bits}"
         );
         let data: [u8; 4] = exec_state.vm_read(fp_as, b);
         exec_state.vm_write(2, mem_addr, &data);

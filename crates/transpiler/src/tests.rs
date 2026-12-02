@@ -433,3 +433,128 @@ fn rounding_mode_from_rm() {
     assert_eq!(RoundingMode::from_rm(0b101), None);
     assert_eq!(RoundingMode::from_rm(0b110), None);
 }
+
+/// Unrecognized OPC-FP instructions (e.g. the D-extension fadd.d, Zfh) must
+/// fall through to later transpiler extensions even when their funct3 is not
+/// RNE/DYN: the arithmetic rounding-mode check runs after the funct7 match.
+#[test]
+fn unknown_funct7_falls_through_regardless_of_rm() {
+    let ext: &dyn TranspilerExtension<F> = &Rv32FTranspilerExtension::new_f();
+    for rm in [RM_RNE, RM_RTZ, RM_RDN, RM_RUP, RM_RMM, 0b101u8, RM_DYN] {
+        // fadd.d: funct7 = 0b0000001 (fmt = D), rs2 = 1
+        let fadd_d = enc(RV32_FP_OPCODE, 2, rm, 3, 1, 0b0000001);
+        assert!(
+            ext.process_custom(&[fadd_d]).is_none(),
+            "fadd.d rm={rm:03b}"
+        );
+        // fcvt.s.h (Zfh): funct7 = 0b0100010, rs2 = 0b00010
+        let fcvt_s_h = enc(RV32_FP_OPCODE, 2, rm, 3, 0b00010, 0b0100010);
+        assert!(
+            ext.process_custom(&[fcvt_s_h]).is_none(),
+            "fcvt.s.h rm={rm:03b}"
+        );
+    }
+    // fadd.s with a reserved rm is still an explicit UNIMP.
+    assert!(is_unimp(enc(RV32_FP_OPCODE, 2, 0b101, 3, 4, FADD_S_FUNCT7)));
+}
+
+/// Writes to x0 (AS 1, offset 0) are discarded like rv32im does: a phantom
+/// nop is emitted. In Zfinx that is every FP instruction with rd = x0; in
+/// F-extension mode only the integer-destination ones (f0 is a real register).
+#[test]
+fn x0_writes_are_discarded() {
+    fn is_nop(insn: u32, ext: &Rv32FTranspilerExtension) -> bool {
+        let out = trans(ext, insn);
+        out.opcode == openvm_transpiler::util::nop::<F>().opcode
+            && out.a.as_canonical_u32() == 0
+            && out.d.as_canonical_u32() == 0
+    }
+    let z = Rv32FTranspilerExtension::new_zfinx();
+    let f = Rv32FTranspilerExtension::new_f();
+    // Integer-destination instructions in both modes.
+    for ext in [&z, &f] {
+        assert!(is_nop(
+            enc(RV32_FP_OPCODE, 0, FEQ_FUNCT3, 3, 4, FCMP_S_FUNCT7),
+            ext
+        ));
+        assert!(is_nop(
+            enc(RV32_FP_OPCODE, 0, FCLASS_FUNCT3, 3, 0, FCLASS_S_FUNCT7),
+            ext
+        ));
+        assert!(is_nop(
+            enc(RV32_FP_OPCODE, 0, FMV_X_S_FUNCT3, 3, 0, FCLASS_S_FUNCT7),
+            ext
+        ));
+        assert!(is_nop(
+            enc(
+                RV32_FP_OPCODE,
+                0,
+                RM_RTZ,
+                3,
+                FCVT_RS2_W as u32,
+                FCVT_W_S_FUNCT7
+            ),
+            ext
+        ));
+    }
+    // Every FP instruction in Zfinx (rd lives in AS 1).
+    assert!(is_nop(
+        enc(RV32_FP_OPCODE, 0, RM_RNE, 3, 4, FADD_S_FUNCT7),
+        &z
+    ));
+    assert!(is_nop(
+        enc(RV32_FP_OPCODE, 0, RM_RNE, 3, 4, FMUL_S_FUNCT7),
+        &z
+    ));
+    assert!(is_nop(
+        enc(RV32_FP_OPCODE, 0, FSGNJN_FUNCT3, 3, 4, FSGNJ_S_FUNCT7),
+        &z
+    ));
+    assert!(is_nop(
+        enc(RV32_FP_OPCODE, 0, RM_RNE, 3, 0, FSQRT_S_FUNCT7),
+        &z
+    ));
+    assert!(is_nop(
+        enc(
+            RV32_FP_OPCODE,
+            0,
+            RM_RNE,
+            3,
+            FCVT_RS2_W as u32,
+            FCVT_S_W_FUNCT7
+        ),
+        &z
+    ));
+    assert!(is_nop(
+        enc_i(RV32_LOAD_FP_OPCODE, 0, FLW_FSW_FUNCT3, 1, 8),
+        &z
+    ));
+    assert!(is_nop(
+        enc(RV32_FP_OPCODE, 0, RM_RNE, 3, 0, FMV_S_X_FUNCT7),
+        &z
+    ));
+    let fmadd = (4u32 << 20) | (3u32 << 15) | ((RM_RNE as u32) << 12) | (FMADD_S_OPCODE as u32);
+    assert!(is_nop(fmadd, &z));
+    // F-extension mode: f0 is an ordinary register, the instruction is kept.
+    assert!(is_opcode(
+        &f,
+        enc(RV32_FP_OPCODE, 0, RM_RNE, 3, 4, FADD_S_FUNCT7),
+        FpOpcode::FADD_S
+    ));
+    assert!(is_opcode(
+        &f,
+        enc_i(RV32_LOAD_FP_OPCODE, 0, FLW_FSW_FUNCT3, 1, 8),
+        FpOpcode::FLW
+    ));
+    assert!(is_opcode(
+        &f,
+        enc(RV32_FP_OPCODE, 0, RM_RNE, 3, 0, FSQRT_S_FUNCT7),
+        FpOpcode::FSQRT_S
+    ));
+    // Non-zero destinations are untouched.
+    assert!(is_opcode(
+        &z,
+        enc(RV32_FP_OPCODE, 1, RM_RNE, 3, 4, FADD_S_FUNCT7),
+        FpOpcode::FADD_S
+    ));
+}

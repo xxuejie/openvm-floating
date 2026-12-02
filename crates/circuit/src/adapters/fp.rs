@@ -139,7 +139,7 @@ impl<AB: InteractionBuilder> VmAdapterAir<AB> for Rv32FpAdapterAir {
 // === Record ===
 
 #[repr(C)]
-#[derive(AlignedBytesBorrow, Debug)]
+#[derive(AlignedBytesBorrow, Debug, Clone)]
 pub struct Rv32FpAdapterRecord {
     pub from_pc: u32,
     pub from_timestamp: u32,
@@ -227,7 +227,13 @@ impl<F: PrimeField32> AdapterTraceFiller<F> for Rv32FpAdapterFiller {
 
     #[inline(always)]
     fn fill_trace_row(&self, mem_helper: &MemoryAuxColsFactory<F>, mut adapter_row: &mut [F]) {
-        let record: &Rv32FpAdapterRecord = unsafe { get_record_from_slice(&mut adapter_row, ()) };
+        let record: Rv32FpAdapterRecord = {
+            // The shared reference must not outlive this block: the row bytes
+            // are handed out as `&mut` columns below (Stacked/Tree Borrows).
+            let record: &Rv32FpAdapterRecord =
+                unsafe { get_record_from_slice(&mut adapter_row, ()) };
+            record.clone()
+        };
         let adapter_row: &mut Rv32FpAdapterCols<F> = adapter_row.borrow_mut();
 
         let timestamp = record.from_timestamp;

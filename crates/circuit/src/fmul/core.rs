@@ -445,10 +445,14 @@ where
             .when(s_finite)
             .when(not(cols.is_high))
             .assert_eq(cols.product[5], cols.p5_lo + f64);
-        // p5_lo must be range-checked, or is_high is a free choice.
+        // p5_lo must be range-checked, or is_high is a free choice. Width-exact:
+        // 7 bits under is_high, 6 bits under !is_high (bit 46 set, bit 47 clear);
+        // a 7-bit check on both let product[5] in [128, 191] claim !is_high.
+        let finite = cols.is_valid * s_finite;
+        let p5_bits = AB::Expr::from_usize(6) + cols.is_high.into();
         self.range_bus
-            .range_check(cols.p5_lo.into(), 7)
-            .eval(builder, cols.is_valid.into());
+            .send(cols.p5_lo.into(), p5_bits)
+            .eval(builder, finite.clone());
 
         // Verify norm_sig: when is_high, norm_sig = product; when !is_high, norm_sig = product << 1.
         // Gated on s_finite for the same reason.
@@ -478,6 +482,15 @@ where
             .when(cols.is_valid)
             .when(not(cols.is_high))
             .assert_zero(shift_carry);
+        // norm_sig must be byte-bounded on finite rows: with 1-bit carries but
+        // unbounded norm_sig, a prover can set a carry against the true one and
+        // wrap a byte (norm_sig[1] = -1 mod p), which then cancels norm2_lo in
+        // slack_sum to forge sticky = 0 and flip the RNE decision.
+        for i in 0..PRODUCT_NUM_LIMBS {
+            self.range_bus
+                .range_check(cols.norm_sig[i].into(), LIMB_BITS)
+                .eval(builder, finite.clone());
+        }
 
         // ── Phase 6: RNE rounding ────────────────────────────────────────
         builder.assert_bool(cols.guard);
@@ -1015,7 +1028,12 @@ where
         let (adapter_row, mut core_row) = unsafe { row_slice.split_at_mut_unchecked(A::WIDTH) };
         self.adapter.fill_trace_row(mem_helper, adapter_row);
 
-        let record: &FmulCoreRecord = unsafe { get_record_from_slice(&mut core_row, ()) };
+        let record: FmulCoreRecord = {
+            // The shared reference must not outlive this block: the row bytes
+            // are handed out as `&mut` columns below (Stacked/Tree Borrows).
+            let record: &FmulCoreRecord = unsafe { get_record_from_slice(&mut core_row, ()) };
+            record.clone()
+        };
         let core_row: &mut FmulCoreCols<F> = core_row.borrow_mut();
 
         let a_bits = u32::from_le_bytes(record.a);
@@ -1233,7 +1251,6 @@ fn fill_fmul_witness<F: PrimeField32>(
         0
     };
     row.p5_lo = F::from_u32(p5_lo);
-    range_chip.add_count(p5_lo, 7);
     let norm = if is_high { prod } else { prod << 1 };
     for i in 0..PRODUCT_NUM_LIMBS {
         row.norm_sig[i] = F::from_u32((norm >> (i * LIMB_BITS)) as u32 & 0xFF);
@@ -1262,11 +1279,13 @@ fn fill_fmul_witness<F: PrimeField32>(
     range_chip.add_count(((norm >> 25) & 0x7F) as u32, 7);
     row.round_up = F::from_bool(round_up);
 
-    // Result decomposition
-    let (r_sign, _, _, _, _, _, r_exp) = decompose(result_bits);
+    // Result decomposition. The result sign is a_sign ^ b_sign unconditionally
+    // (the AIR pins it on every row); NaN results are the positive canonical
+    // NaN regardless, so their bit 31 must not be copied into result_sign.
+    let (_, _, _, _, _, _, r_exp) = decompose(result_bits);
     let r_mant = result_bits & 0x7FFFFF;
 
-    row.result_sign = F::from_u32(r_sign);
+    row.result_sign = F::from_u32(a_sign ^ b_sign);
     row.result_exp = F::from_u32(r_exp);
     row.result[0] = F::from_u32(result_bits & 0xFF);
     row.result[1] = F::from_u32((result_bits >> 8) & 0xFF);
@@ -1290,6 +1309,14 @@ fn fill_fmul_witness<F: PrimeField32>(
     row.s_inf = F::from_bool(s_inf);
     row.s_zero = F::from_bool(s_zero);
     row.s_finite = F::from_bool(!is_nan_res && !s_inf && !s_zero);
+    // Mirrors the AIR's finite-row range checks on p5_lo (width-exact) and the
+    // norm_sig bytes.
+    if !is_nan_res && !s_inf && !s_zero {
+        range_chip.add_count(p5_lo, if is_high { 7 } else { 6 });
+        for i in 0..PRODUCT_NUM_LIMBS {
+            range_chip.add_count(((norm >> (i * LIMB_BITS)) as u32) & 0xFF, 8);
+        }
+    }
 
     // 1-bit shift carries for the <<1 normalization (finite, !is_high only).
     let s_finite = !is_nan_res && !s_inf && !s_zero;
@@ -2262,5 +2289,116 @@ mod full_eval_tests {
                 b0.failures
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod audit_regression_tests {
+    use super::*;
+    use crate::test_utils::NumericBuilder;
+    use openvm_circuit_primitives::is_less_than::IsLtSubAir;
+    use openvm_circuit_primitives::var_range::{
+        SharedVariableRangeCheckerChip, VariableRangeCheckerBus, VariableRangeCheckerChip,
+    };
+    use openvm_stark_sdk::p3_baby_bear::BabyBear;
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+
+    type F = BabyBear;
+
+    fn rc() -> SharedVariableRangeCheckerChip {
+        Arc::new(VariableRangeCheckerChip::new(VariableRangeCheckerBus::new(
+            0, 16,
+        )))
+    }
+
+    fn fill(a: u32, b: u32) -> (FmulCoreCols<F>, SharedVariableRangeCheckerChip) {
+        let chip = rc();
+        let lt_air = IsLtSubAir::new(chip.bus(), 8);
+        let mut row = FmulCoreCols::<F>::default();
+        fill_fmul_witness(&mut row, a, b, fmul_s(a, b), &chip, &lt_air);
+        (row, chip)
+    }
+
+    fn gates(row: &FmulCoreCols<F>) -> NumericBuilder<F> {
+        let air = FmulCoreAir::new(VariableRangeCheckerBus::new(0, 16), 0);
+        let mut b = NumericBuilder::new(vec![]);
+        air.eval_special_cases(&mut b, row);
+        b
+    }
+
+    /// NaN results with opposite operand signs: the result is the positive
+    /// canonical NaN, but `result_sign` must be a_sign ^ b_sign (pinned by the
+    /// AIR on every row), not the sign bit of the result.
+    #[test]
+    fn opposite_sign_nan_results_are_provable() {
+        for (a, b) in [
+            ((-1.0f32).to_bits(), f32::NAN.to_bits()),
+            (f32::NEG_INFINITY.to_bits(), 0.0f32.to_bits()),
+            (1.0f32.to_bits(), (-f32::NAN).to_bits()),
+            (0.0f32.to_bits(), f32::NEG_INFINITY.to_bits()),
+        ] {
+            assert!(f32::from_bits(fmul_s(a, b)).is_nan());
+            let (row, _) = fill(a, b);
+            assert_eq!(row.is_nan_result, F::ONE);
+            assert_eq!(
+                row.result_sign.as_canonical_u32(),
+                ((a >> 31) ^ (b >> 31)) & 1,
+                "result_sign for {a:08x} * {b:08x}"
+            );
+            let g = gates(&row);
+            assert!(g.ok(), "{a:08x} * {b:08x}: {:?}", g.failures);
+        }
+    }
+
+    /// The norm_sig bytes and p5_lo must be range-checked on finite rows
+    /// (width-exact for p5_lo): the filler registers the matching counts.
+    #[test]
+    fn norm_sig_and_p5_lo_range_checks_registered() {
+        let (row, chip) = fill(0x3F800080, 0x3F8180FF);
+        assert_eq!(row.s_finite, F::ONE);
+        for i in 0..PRODUCT_NUM_LIMBS {
+            let v = row.norm_sig[i].as_canonical_u32() as usize;
+            assert!(v < 256);
+            let idx = (1 << 8) + v - 1;
+            assert!(
+                chip.count[idx].load(Ordering::Relaxed) > 0,
+                "norm_sig[{i}] = {v} not range-checked"
+            );
+        }
+        let p5 = row.p5_lo.as_canonical_u32() as usize;
+        let width = if row.is_high == F::ONE { 7 } else { 6 };
+        assert!(p5 < (1 << width));
+        let idx = (1 << width) + p5 - 1;
+        assert!(
+            chip.count[idx].load(Ordering::Relaxed) > 0,
+            "p5_lo not range-checked"
+        );
+        assert!(gates(&row).ok());
+    }
+
+    /// The audited sticky forgery (carry against the true one wrapping
+    /// norm_sig[1] to -1 so that slack_sum == 0) satisfies the carry chain
+    /// equations; only the byte range checks reject it, and the wrapped byte
+    /// is outside [0, 256).
+    #[test]
+    fn wrapped_norm_sig_forgery_leaves_the_byte_range() {
+        let (mut row, _) = fill(0x3F800080, 0x3F8180FF);
+        assert_eq!(fmul_s(0x3F800080, 0x3F8180FF), 0x3F818181);
+        // norm_sig[0] = 0, norm_sig[1] = -1 (mod p): chain-consistent with
+        // product[0] = 128, product[1] = 127 and carries [1, 1].
+        assert_eq!(row.norm_sig[0].as_canonical_u32(), 0);
+        assert_eq!(row.product[0].as_canonical_u32(), 128);
+        assert_eq!(row.product[1].as_canonical_u32(), 127);
+        row.norm_sig[1] = F::NEG_ONE;
+        let wrapped = row.norm_sig[1].as_canonical_u32();
+        assert!(wrapped >= 256, "wrapped byte is in range");
+        // With norm_sig[2] = 129 (norm2_lo = 1, guard = 1) as in the forged row,
+        // slack_sum = norm_sig[0] + norm_sig[1] + norm2_lo == 0 in the field.
+        row.norm_sig[2] = F::from_u32(129);
+        row.norm2_lo = F::ONE;
+        row.guard = F::ONE;
+        let slack = row.norm_sig[0] + row.norm_sig[1] + row.norm2_lo;
+        assert!(slack.is_zero());
     }
 }

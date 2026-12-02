@@ -549,7 +549,12 @@ where
     fn fill_trace_row(&self, mem_helper: &MemoryAuxColsFactory<F>, row_slice: &mut [F]) {
         let (adapter_row, mut core_row) = unsafe { row_slice.split_at_mut_unchecked(A::WIDTH) };
         self.adapter.fill_trace_row(mem_helper, adapter_row);
-        let record: &FcvtI2FCoreRecord = unsafe { get_record_from_slice(&mut core_row, ()) };
+        let record: FcvtI2FCoreRecord = {
+            // The shared reference must not outlive this block: the row bytes
+            // are handed out as `&mut` columns below (Stacked/Tree Borrows).
+            let record: &FcvtI2FCoreRecord = unsafe { get_record_from_slice(&mut core_row, ()) };
+            record.clone()
+        };
         let core_row: &mut FcvtI2FCoreCols<F> = core_row.borrow_mut();
         let a_bits = u32::from_le_bytes(record.a);
         let (is_wu, mode) = opcode_info(FpOpcode::from_usize(record.opcode as usize)).unwrap();

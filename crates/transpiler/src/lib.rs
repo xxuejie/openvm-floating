@@ -35,6 +35,22 @@ fn unimp_rounding_mode<F: PrimeField32>(instruction_u32: u32, rm: u8) -> Transpi
     TranspilerOutput::one_to_one(openvm_transpiler::util::unimp())
 }
 
+/// Writes to the hardwired integer register `x0` (AS 1, offset 0) are
+/// discarded, exactly as the rv32im transpiler does: the instruction becomes a
+/// phantom nop. In Zfinx mode (`fp_register_as == 1`) this covers every FP
+/// instruction with `rd = x0`; in F-extension mode it covers only the
+/// integer-destination instructions (`feq/flt/fle`, `fclass`, `fcvt.w[u].s`,
+/// `fmv.x.s`), since `f0` is an ordinary register. (`flw x0` in Zfinx therefore
+/// performs no memory access; the only observable difference is a skipped
+/// misaligned-address fault, which the VM reports as an error anyway.)
+fn discard_x0_write<F: PrimeField32>(write_as: u32, rd: u32) -> Option<TranspilerOutput<F>> {
+    if write_as == RV32_REGISTER_AS && rd == 0 {
+        Some(TranspilerOutput::one_to_one(openvm_transpiler::util::nop()))
+    } else {
+        None
+    }
+}
+
 /// Transpiler extension for RISC-V F / Zfinx single-precision floating-point instructions.
 ///
 /// Recognizes OPC-FP (0x53) instructions and converts them to OpenVM opcodes.
@@ -109,6 +125,9 @@ impl<F: PrimeField32> TranspilerExtension<F> for Rv32FTranspilerExtension {
             let rs1 = ((instruction_u32 >> 15) & 0b11111) as usize;
             let rs2 = ((instruction_u32 >> 20) & 0b11111) as usize;
             let rs3 = ((instruction_u32 >> 27) & 0b11111) as usize;
+            if let Some(nop) = discard_x0_write::<F>(self.fp_register_as, rd as u32) {
+                return Some(nop);
+            }
             return Some(TranspilerOutput::one_to_one(Instruction::new(
                 openvm_instructions::VmOpcode::from_usize(opcode_out.global_opcode_usize()),
                 F::from_usize(RV32_REGISTER_NUM_LIMBS * rd),
@@ -128,6 +147,9 @@ impl<F: PrimeField32> TranspilerExtension<F> for Rv32FTranspilerExtension {
                 let funct3 = ((instruction_u32 >> 12) & 0b111) as u8;
                 if funct3 != FLW_FSW_FUNCT3 {
                     return None; // fld (double) not supported
+                }
+                if let Some(nop) = discard_x0_write::<F>(self.fp_register_as, dec_insn.rd as u32) {
+                    return Some(nop);
                 }
                 return Some(TranspilerOutput::one_to_one(Instruction::new(
                     openvm_instructions::VmOpcode::from_usize(FpOpcode::FLW.global_opcode_usize()),
@@ -167,6 +189,9 @@ impl<F: PrimeField32> TranspilerExtension<F> for Rv32FTranspilerExtension {
 
         // fmv.x.s: move FP bits to integer register (funct7=FCLASS_S_FUNCT7, funct3=000, rs2=0)
         if funct7 == FCLASS_S_FUNCT7 && rm == FMV_X_S_FUNCT3 && dec_insn.rs2 == 0 {
+            if let Some(nop) = discard_x0_write::<F>(RV32_REGISTER_AS, dec_insn.rd as u32) {
+                return Some(nop);
+            }
             return Some(TranspilerOutput::one_to_one(Instruction::new(
                 openvm_instructions::VmOpcode::from_usize(FpOpcode::FMV_X_S.global_opcode_usize()),
                 F::from_usize(RV32_REGISTER_NUM_LIMBS * dec_insn.rd),
@@ -181,6 +206,9 @@ impl<F: PrimeField32> TranspilerExtension<F> for Rv32FTranspilerExtension {
 
         // fmv.s.x: move integer bits to FP register (funct7=FMV_S_X_FUNCT7, funct3=000, rs2=0)
         if funct7 == FMV_S_X_FUNCT7 && rm == 0 && dec_insn.rs2 == 0 {
+            if let Some(nop) = discard_x0_write::<F>(self.fp_register_as, dec_insn.rd as u32) {
+                return Some(nop);
+            }
             return Some(TranspilerOutput::one_to_one(Instruction::new(
                 openvm_instructions::VmOpcode::from_usize(FpOpcode::FMV_S_X.global_opcode_usize()),
                 F::from_usize(RV32_REGISTER_NUM_LIMBS * dec_insn.rd),
@@ -201,6 +229,9 @@ impl<F: PrimeField32> TranspilerExtension<F> for Rv32FTranspilerExtension {
                 FSGNJX_FUNCT3 => FpOpcode::FSGNJX_S,
                 _ => return None,
             };
+            if let Some(nop) = discard_x0_write::<F>(self.fp_register_as, dec_insn.rd as u32) {
+                return Some(nop);
+            }
             return Some(TranspilerOutput::one_to_one(Instruction::new(
                 openvm_instructions::VmOpcode::from_usize(opcode_out.global_opcode_usize()),
                 F::from_usize(RV32_REGISTER_NUM_LIMBS * dec_insn.rd),
@@ -220,6 +251,9 @@ impl<F: PrimeField32> TranspilerExtension<F> for Rv32FTranspilerExtension {
                 FMAX_FUNCT3 => FpOpcode::FMAX_S,
                 _ => return None,
             };
+            if let Some(nop) = discard_x0_write::<F>(self.fp_register_as, dec_insn.rd as u32) {
+                return Some(nop);
+            }
             return Some(TranspilerOutput::one_to_one(Instruction::new(
                 openvm_instructions::VmOpcode::from_usize(opcode_out.global_opcode_usize()),
                 F::from_usize(RV32_REGISTER_NUM_LIMBS * dec_insn.rd),
@@ -241,6 +275,9 @@ impl<F: PrimeField32> TranspilerExtension<F> for Rv32FTranspilerExtension {
                 FEQ_FUNCT3 => FpOpcode::FEQ_S,
                 _ => return None,
             };
+            if let Some(nop) = discard_x0_write::<F>(RV32_REGISTER_AS, dec_insn.rd as u32) {
+                return Some(nop);
+            }
             return Some(TranspilerOutput::one_to_one(Instruction::new(
                 openvm_instructions::VmOpcode::from_usize(opcode_out.global_opcode_usize()),
                 F::from_usize(RV32_REGISTER_NUM_LIMBS * dec_insn.rd),
@@ -257,6 +294,9 @@ impl<F: PrimeField32> TranspilerExtension<F> for Rv32FTranspilerExtension {
         if funct7 == FCLASS_S_FUNCT7 {
             if rm != FCLASS_FUNCT3 || dec_insn.rs2 != 0 {
                 return None;
+            }
+            if let Some(nop) = discard_x0_write::<F>(RV32_REGISTER_AS, dec_insn.rd as u32) {
+                return Some(nop);
             }
             return Some(TranspilerOutput::one_to_one(Instruction::new(
                 openvm_instructions::VmOpcode::from_usize(FpOpcode::FCLASS_S.global_opcode_usize()),
@@ -278,6 +318,9 @@ impl<F: PrimeField32> TranspilerExtension<F> for Rv32FTranspilerExtension {
             }
             if rm != RM_RNE && rm != RM_DYN {
                 return Some(unimp_rounding_mode(instruction_u32, rm));
+            }
+            if let Some(nop) = discard_x0_write::<F>(self.fp_register_as, dec_insn.rd as u32) {
+                return Some(nop);
             }
             return Some(TranspilerOutput::one_to_one(Instruction::new(
                 openvm_instructions::VmOpcode::from_usize(FpOpcode::FSQRT_S.global_opcode_usize()),
@@ -320,6 +363,9 @@ impl<F: PrimeField32> TranspilerExtension<F> for Rv32FTranspilerExtension {
                     self.fp_register_as,
                 )
             };
+            if let Some(nop) = discard_x0_write::<F>(write_as, dec_insn.rd as u32) {
+                return Some(nop);
+            }
             return Some(TranspilerOutput::one_to_one(Instruction::new(
                 openvm_instructions::VmOpcode::from_usize(opcode_out.global_opcode_usize()),
                 F::from_usize(RV32_REGISTER_NUM_LIMBS * dec_insn.rd),
@@ -332,18 +378,24 @@ impl<F: PrimeField32> TranspilerExtension<F> for Rv32FTranspilerExtension {
             )));
         }
 
-        // Arithmetic instructions: only RNE and DYN (treated as RNE) are supported.
-        if rm != RM_RNE && rm != RM_DYN {
-            return Some(unimp_rounding_mode(instruction_u32, rm));
-        }
-
+        // Arithmetic instructions. Match funct7 first so that OPC-FP
+        // instructions this extension does not know (fadd.d, Zfh, custom
+        // extensions) fall through to later transpiler extensions instead of
+        // being hijacked as UNIMP by a non-RNE funct3. Then the rounding-mode
+        // policy: only RNE and DYN (treated as RNE) are supported.
         let opcode_out = match funct7 {
             FADD_S_FUNCT7 => FpOpcode::FADD_S,
             FSUB_S_FUNCT7 => FpOpcode::FSUB_S,
             FMUL_S_FUNCT7 => FpOpcode::FMUL_S,
             FDIV_S_FUNCT7 => FpOpcode::FDIV_S,
-            _ => return None, // Not an F instruction we handle (e.g. FSQRT, FSGNJ, etc.)
+            _ => return None, // Not an F instruction we handle (e.g. fadd.d, fcvt.h.s)
         };
+        if rm != RM_RNE && rm != RM_DYN {
+            return Some(unimp_rounding_mode(instruction_u32, rm));
+        }
+        if let Some(nop) = discard_x0_write::<F>(self.fp_register_as, dec_insn.rd as u32) {
+            return Some(nop);
+        }
 
         let inst = Instruction::new(
             openvm_instructions::VmOpcode::from_usize(opcode_out.global_opcode_usize()),

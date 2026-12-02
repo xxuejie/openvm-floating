@@ -185,6 +185,13 @@ where
                 .range_check(cols.result[i].into(), 8)
                 .eval(builder, cols.is_valid.into());
         }
+        // Pin the (lo, hi) split of the result exponent explicitly (the 8-bit
+        // result byte RCs already imply it; this makes gate-level corruption
+        // tests see it too, matching fma / fmul).
+        builder.assert_bool(cols.r_exp_lo);
+        self.range_bus
+            .range_check(cols.r_exp_hi.into(), 7)
+            .eval(builder, cols.is_valid.into());
 
         // ── Classification ───────────────────────────────────────────────
         let a_exp = cols.a_exp_lo + cols.a_hi * f2;
@@ -217,9 +224,11 @@ where
         // ── Special-case selection ───────────────────────────────────────
         // Canonical NaN: NaN input, or negative nonzero (incl. -inf and
         // negative subnormals).
+        // NaN input, or negative nonzero (incl. -inf and negative subnormals).
+        // Boolean OR: a negative NaN is both, and must give canon_sel = 1.
         builder.assert_eq(
             cols.canon_sel,
-            cols.a_nan + cols.a_sign * (one.clone() - cols.a_zero),
+            cols.a_nan + cols.a_sign * (one.clone() - cols.a_zero) * (one.clone() - cols.a_nan),
         );
         builder.assert_eq(cols.inf_res, cols.a_inf * (one.clone() - cols.a_sign));
         builder.assert_eq(cols.zero_res, cols.a_zero);
@@ -678,7 +687,12 @@ where
     fn fill_trace_row(&self, mem_helper: &MemoryAuxColsFactory<F>, row_slice: &mut [F]) {
         let (adapter_row, mut core_row) = unsafe { row_slice.split_at_mut_unchecked(A::WIDTH) };
         self.adapter.fill_trace_row(mem_helper, adapter_row);
-        let record: &FsqrtCoreRecord = unsafe { get_record_from_slice(&mut core_row, ()) };
+        let record: FsqrtCoreRecord = {
+            // The shared reference must not outlive this block: the row bytes
+            // are handed out as `&mut` columns below (Stacked/Tree Borrows).
+            let record: &FsqrtCoreRecord = unsafe { get_record_from_slice(&mut core_row, ()) };
+            record.clone()
+        };
         let core_row: &mut FsqrtCoreCols<F> = core_row.borrow_mut();
         let a_bits = u32::from_le_bytes(record.a);
         fill_fsqrt_witness(core_row, a_bits, fsqrt_s(a_bits), &self.range_checker);
@@ -758,6 +772,8 @@ fn fill_fsqrt_witness<F: PrimeField32>(
         zero_finite_columns(core_row);
     }
 
+    // Mirrors the AIR's 7-bit range check on r_exp_hi (all valid rows).
+    range_checker.add_count(core_row.r_exp_hi.as_canonical_u32(), 7);
     core_row.is_valid = F::ONE;
 }
 
@@ -1393,6 +1409,42 @@ mod corruption_sweep_tests {
                 &pinned,
                 &format!("fsqrt a={a:08x}"),
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod negative_nan_tests {
+    use super::*;
+    use crate::test_utils::NumericBuilder;
+    use openvm_circuit::arch::{BasicAdapterInterface, MinimalInstruction, VmCoreAir};
+    use openvm_circuit_primitives::var_range::{
+        SharedVariableRangeCheckerChip, VariableRangeCheckerBus, VariableRangeCheckerChip,
+    };
+    use openvm_stark_sdk::p3_baby_bear::BabyBear;
+    use std::{borrow::BorrowMut, sync::Arc};
+
+    type F = BabyBear;
+    type TestI = BasicAdapterInterface<F, MinimalInstruction<F>, 1, 1, 4, 4>;
+
+    /// A negative NaN is both "NaN input" and "negative nonzero"; canon_sel must
+    /// be the boolean OR (1), not the sum (2), so these honest rows are provable.
+    #[test]
+    fn negative_nan_inputs_are_provable() {
+        for a in [0xFFC0_0000u32, 0xFF80_0001, 0xFFFF_0000, 0x7FC0_0000] {
+            assert!(f32::from_bits(a).is_nan());
+            let chip: SharedVariableRangeCheckerChip = Arc::new(VariableRangeCheckerChip::new(
+                VariableRangeCheckerBus::new(0, 16),
+            ));
+            let mut buf = vec![F::ZERO; FsqrtCoreCols::<F>::width()];
+            let cols: &mut FsqrtCoreCols<F> = buf.as_mut_slice().borrow_mut();
+            fill_fsqrt_witness(cols, a, fsqrt_s(a), &chip);
+            assert_eq!(cols.canon_sel, F::ONE);
+            assert_eq!(cols.is_special, F::ONE);
+            let air = FsqrtCoreAir::new(VariableRangeCheckerBus::new(0, 16), 0);
+            let mut b = NumericBuilder::new(vec![]);
+            VmCoreAir::<NumericBuilder<F>, TestI>::eval(&air, &mut b, &buf, F::ZERO);
+            assert!(b.ok(), "fsqrt({a:08x}): {:?}", b.failures);
         }
     }
 }

@@ -149,16 +149,28 @@ fuzz_target!(|data: &[u8]| {
             (Some(Some(op)), Some(output)) => {
                 assert_eq!(output.instructions.len(), 1, "insn {insn:#010x}");
                 let inst = output.instructions[0].as_ref().expect("instruction");
-                assert_eq!(
-                    inst.opcode.as_usize(),
-                    op.global_opcode_usize(),
-                    "insn {insn:#010x}: opcode mismatch (expected {op:?})"
-                );
                 // rd / rs1 pointers
                 let rd = (insn >> 7) & 0b11111;
                 let rs1 = (insn >> 15) & 0b11111;
-                assert_eq!(inst.a.as_canonical_u32(), 4 * rd, "insn {insn:#010x}: rd");
-                assert_eq!(inst.b.as_canonical_u32(), 4 * rs1, "insn {insn:#010x}: rs1");
+                // (Only R/I/R4-type words reach here, so bits 7..11 are rd.)
+                if rd == 0 {
+                    // The default extension is Zfinx: every FP instruction with
+                    // rd = x0 discards its write and transpiles to a phantom nop.
+                    let nop = openvm_transpiler::util::nop::<F>();
+                    assert_eq!(
+                        inst.opcode.as_usize(),
+                        nop.opcode.as_usize(),
+                        "insn {insn:#010x}: expected nop for rd = x0 (got {op:?})"
+                    );
+                } else {
+                    assert_eq!(
+                        inst.opcode.as_usize(),
+                        op.global_opcode_usize(),
+                        "insn {insn:#010x}: opcode mismatch (expected {op:?})"
+                    );
+                    assert_eq!(inst.a.as_canonical_u32(), 4 * rd, "insn {insn:#010x}: rd");
+                    assert_eq!(inst.b.as_canonical_u32(), 4 * rs1, "insn {insn:#010x}: rs1");
+                }
             }
             (Some(None), Some(output)) => {
                 // UNIMP expected

@@ -1149,6 +1149,51 @@ fn test_fcvt_s_w_rounding_modes() {
 }
 
 // ════════════════════════════════════════════════════════════════════════════
+// x0 is hardwired: FP instructions with rd = x0 (Zfinx) must not write it.
+// ════════════════════════════════════════════════════════════════════════════
+
+#[test]
+fn test_x0_writes_are_discarded_through_the_transpiler() {
+    use openvm_rv32f_guest::{
+        FADD_S_FUNCT7, FCLASS_FUNCT3, FCLASS_S_FUNCT7, FCMP_S_FUNCT7, FEQ_FUNCT3, FLW_FSW_FUNCT3,
+        RM_RNE,
+    };
+    use openvm_rv32f_transpiler::Rv32FTranspilerExtension;
+    use openvm_transpiler::TranspilerExtension;
+
+    // fadd.s x0, x1, x2 / feq.s x0, x1, x2 / flw x0, 0(x1) / fclass.s x0, x1
+    // encoded for Zfinx, transpiled, and executed.
+    let ext = Rv32FTranspilerExtension::new_zfinx();
+    let mut instrs = Vec::new();
+    for insn in [
+        0x53 | (RM_RNE as u32) << 12 | (2 << 15) | (3 << 20) | (FADD_S_FUNCT7 as u32) << 25, // fadd.s x0, x2, x3
+        0x53 | (FEQ_FUNCT3 as u32) << 12 | (2 << 15) | (3 << 20) | (FCMP_S_FUNCT7 as u32) << 25, // feq.s x0, x2, x3
+        0x53 | (FCLASS_FUNCT3 as u32) << 12 | (2 << 15) | (FCLASS_S_FUNCT7 as u32) << 25, // fclass.s x0, x2
+        0x07 | (FLW_FSW_FUNCT3 as u32) << 12 | (2 << 15), // flw x0, 0(x2)
+    ] {
+        let out = ext
+            .process_custom(&[insn])
+            .expect("F instruction must be handled");
+        assert_eq!(out.used_u32s, 1);
+        instrs.push(out.instructions[0].clone().expect("one instruction"));
+    }
+    instrs.push(terminate());
+
+    let mut mem = SparseMemoryImage::new();
+    write_fp_reg(&mut mem, 2, 5.0);
+    write_fp_reg(&mut mem, 3, 7.0);
+    // x1 holds a non-zero value that the first instruction would overwrite
+    // if writes were not discarded (fadd x0 would read x2 + x3 = 12).
+    write_fp_reg_bits(&mut mem, 1, 0xDEADBEEF);
+    write_fp_reg_bits(&mut mem, 0, 0);
+
+    let state = run_program(instrs, mem);
+    assert_eq!(read_fp_reg_bits(&state, 0), 0, "x0 was corrupted");
+    assert_eq!(read_fp_reg_bits(&state, 1), 0xDEADBEEF);
+    assert_eq!(read_fp_reg_bits(&state, 2), 5.0f32.to_bits());
+}
+
+// ════════════════════════════════════════════════════════════════════════════
 // FMADD.S / FMSUB.S / FNMSUB.S / FNMADD.S execution tests
 // ════════════════════════════════════════════════════════════════════════════
 
@@ -1521,6 +1566,27 @@ fn test_fsw_misaligned_fails_loudly() {
     write_int_reg_bits(&mut mem, 1, 0x1002);
     write_fp_reg(&mut mem, 2, 1.0);
     let state = run_program(vec![fsw(1, 2, 0), terminate()], mem);
+    let _ = state;
+}
+
+/// An aligned but out-of-bounds address (`flw x1, -4(x0)` -> 0xFFFFFFFC) must
+/// fail loudly in the interpreter, not reach the unchecked guest memory read.
+#[test]
+#[should_panic(expected = "mem_ptr")]
+fn test_flw_out_of_bounds_fails_loudly() {
+    let mut mem = SparseMemoryImage::new();
+    write_int_reg_bits(&mut mem, 1, 0);
+    let state = run_program(vec![flw(0, 1, 0xFFFC), terminate()], mem); // -4
+    let _ = state;
+}
+
+#[test]
+#[should_panic(expected = "mem_ptr")]
+fn test_fsw_out_of_bounds_fails_loudly() {
+    let mut mem = SparseMemoryImage::new();
+    write_int_reg_bits(&mut mem, 1, 0);
+    write_fp_reg(&mut mem, 2, 1.0);
+    let state = run_program(vec![fsw(1, 2, 0xFFF8), terminate()], mem); // -8
     let _ = state;
 }
 
