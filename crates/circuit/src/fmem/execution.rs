@@ -2,7 +2,12 @@ use std::borrow::{Borrow, BorrowMut};
 
 use openvm_circuit::{arch::*, system::memory::online::GuestMemory};
 use openvm_circuit_primitives_derive::AlignedBytesBorrow;
-use openvm_instructions::{instruction::Instruction, program::DEFAULT_PC_STEP, LocalOpcode};
+use openvm_instructions::{
+    instruction::Instruction,
+    program::DEFAULT_PC_STEP,
+    riscv::{RV32_MEMORY_AS, RV32_REGISTER_NUM_LIMBS},
+    LocalOpcode,
+};
 use openvm_rv32f_transpiler::FpOpcode;
 use openvm_stark_backend::p3_field::PrimeField32;
 
@@ -37,18 +42,41 @@ impl<A> FmemExecutor<A> {
             FpOpcode::FSW => false,
             _ => return Err(StaticProgramError::InvalidInstruction(pc)),
         };
-        if inst.f.is_zero() != is_load {
+        // Operand layout as pinned by the transpiler and the AIR: f is exactly
+        // the store flag (not merely zero / non-zero), d/e are the memory (2)
+        // and FP-register address spaces in the order fixed by the direction,
+        // and the register offsets stay inside the 32-register file. Only
+        // hand-crafted (non-transpiled) programs can violate these; reject
+        // them before the unchecked guest memory accesses.
+        if inst.f != F::from_bool(!is_load) {
+            return Err(StaticProgramError::InvalidInstruction(pc));
+        }
+        let (mem_as, fp_as) = if is_load {
+            (inst.e, inst.d)
+        } else {
+            (inst.d, inst.e)
+        };
+        if mem_as.as_canonical_u32() != RV32_MEMORY_AS
+            || fp_as.as_canonical_u32() != self.fp_register_as
+        {
+            return Err(StaticProgramError::InvalidInstruction(pc));
+        }
+        let (fp_ptr, base_ptr) = if is_load {
+            (inst.a, inst.b)
+        } else {
+            (inst.b, inst.a)
+        };
+        let reg_file_bytes = (RV32_REGISTER_NUM_LIMBS * 32) as u32;
+        if fp_ptr.as_canonical_u32() >= reg_file_bytes
+            || base_ptr.as_canonical_u32() >= reg_file_bytes
+        {
             return Err(StaticProgramError::InvalidInstruction(pc));
         }
         *data = FmemPreCompute {
             a: inst.a.as_canonical_u32() as u8,
             b: inst.b.as_canonical_u32() as u8,
             c: (inst.c.as_canonical_u32() & 0xFFFF) as u16,
-            fp_as: if is_load {
-                inst.d.as_canonical_u32() as u8
-            } else {
-                inst.e.as_canonical_u32() as u8
-            },
+            fp_as: self.fp_register_as as u8,
             is_load: is_load as u8,
             pointer_max_bits: self.pointer_max_bits as u8,
         };

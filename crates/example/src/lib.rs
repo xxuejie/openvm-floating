@@ -1590,6 +1590,33 @@ fn test_fsw_out_of_bounds_fails_loudly() {
     let _ = state;
 }
 
+/// Hand-crafted operand fields the transpiler never produces (a non-boolean
+/// store flag, a foreign FP address space, an out-of-file register offset) are
+/// rejected by the fmem pre-compute before any memory access.
+#[test]
+#[should_panic(expected = "InvalidInstruction")]
+fn test_fsw_non_boolean_store_flag_rejected() {
+    let mut insn = fsw(1, 2, 0);
+    insn.f = F::from_u32(2);
+    let _ = run_program(vec![insn, terminate()], SparseMemoryImage::new());
+}
+
+#[test]
+#[should_panic(expected = "InvalidInstruction")]
+fn test_flw_foreign_address_space_rejected() {
+    let mut insn = flw(0, 1, 0);
+    insn.d = F::from_u32(5); // FP_AS is 1 (Zfinx)
+    let _ = run_program(vec![insn, terminate()], SparseMemoryImage::new());
+}
+
+#[test]
+#[should_panic(expected = "InvalidInstruction")]
+fn test_flw_out_of_file_register_offset_rejected() {
+    let mut insn = flw(0, 1, 0);
+    insn.a = F::from_usize(4 * 40);
+    let _ = run_program(vec![insn, terminate()], SparseMemoryImage::new());
+}
+
 // ════════════════════════════════════════════════════════════════════════════
 // Execution-level fuzz: random operands through the VM interpreter, verified
 // against the native semantics helpers from the circuit crate.

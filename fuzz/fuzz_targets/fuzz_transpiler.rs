@@ -45,6 +45,18 @@ fn expected_decode(insn: u32) -> Option<Option<FpOpcode>> {
         return Some(if rm_ok(rm) { Some(op) } else { None });
     }
 
+    // flw / fsw: only the single-precision funct3 is ours (fld / fsd fall
+    // through to later extensions).
+    if opcode == RV32_LOAD_FP_OPCODE || opcode == RV32_STORE_FP_OPCODE {
+        if rm != FLW_FSW_FUNCT3 {
+            return None;
+        }
+        return Some(Some(if opcode == RV32_LOAD_FP_OPCODE {
+            FpOpcode::FLW
+        } else {
+            FpOpcode::FSW
+        }));
+    }
     if opcode != RV32_FP_OPCODE {
         return None;
     }
@@ -99,9 +111,16 @@ fn expected_decode(insn: u32) -> Option<Option<FpOpcode>> {
                 })
             }
         }
-        FCLASS_S_FUNCT7 => {
-            if rm == FCLASS_FUNCT3 && rs2 == 0 {
-                Some(Some(FpOpcode::FCLASS_S))
+        // fclass.s (funct3 = 001) and fmv.x.s (funct3 = 000), both with rs2 = 0.
+        FCLASS_S_FUNCT7 => match (rm, rs2) {
+            (FCLASS_FUNCT3, 0) => Some(Some(FpOpcode::FCLASS_S)),
+            (FMV_X_S_FUNCT3, 0) => Some(Some(FpOpcode::FMV_X_S)),
+            _ => None,
+        },
+        // fmv.s.x: funct3 = 000, rs2 = 0.
+        FMV_S_X_FUNCT7 => {
+            if rm == FMV_X_S_FUNCT3 && rs2 == 0 {
+                Some(Some(FpOpcode::FMV_S_X))
             } else {
                 None
             }
@@ -149,10 +168,13 @@ fuzz_target!(|data: &[u8]| {
             (Some(Some(op)), Some(output)) => {
                 assert_eq!(output.instructions.len(), 1, "insn {insn:#010x}");
                 let inst = output.instructions[0].as_ref().expect("instruction");
-                // rd / rs1 pointers
+                // Operand pointers. fsw is S-type: bits 7..11 are imm[4:0]
+                // (no rd), rs2 sits in bits 20..24 and lands in `b`.
                 let rd = (insn >> 7) & 0b11111;
                 let rs1 = (insn >> 15) & 0b11111;
-                // (Only R/I/R4-type words reach here, so bits 7..11 are rd.)
+                let rs2 = (insn >> 20) & 0b11111;
+                let is_fsw = op == FpOpcode::FSW;
+                let rd = if is_fsw { 1 } else { rd };
                 if rd == 0 {
                     // The default extension is Zfinx: every FP instruction with
                     // rd = x0 discards its write and transpiles to a phantom nop.
@@ -168,8 +190,17 @@ fuzz_target!(|data: &[u8]| {
                         op.global_opcode_usize(),
                         "insn {insn:#010x}: opcode mismatch (expected {op:?})"
                     );
-                    assert_eq!(inst.a.as_canonical_u32(), 4 * rd, "insn {insn:#010x}: rd");
-                    assert_eq!(inst.b.as_canonical_u32(), 4 * rs1, "insn {insn:#010x}: rs1");
+                    if is_fsw {
+                        assert_eq!(
+                            inst.a.as_canonical_u32(),
+                            4 * rs1,
+                            "insn {insn:#010x}: base"
+                        );
+                        assert_eq!(inst.b.as_canonical_u32(), 4 * rs2, "insn {insn:#010x}: rs2");
+                    } else {
+                        assert_eq!(inst.a.as_canonical_u32(), 4 * rd, "insn {insn:#010x}: rd");
+                        assert_eq!(inst.b.as_canonical_u32(), 4 * rs1, "insn {insn:#010x}: rs1");
+                    }
                 }
             }
             (Some(None), Some(output)) => {
@@ -185,7 +216,13 @@ fuzz_target!(|data: &[u8]| {
             (Some(Some(op)), None) => {
                 panic!("insn {insn:#010x}: extension missed valid {op:?}");
             }
-            _ => {}
+            (Some(None), None) => {
+                panic!("insn {insn:#010x}: expected UNIMP, extension returned None");
+            }
+            (None, Some(_)) => {
+                panic!("insn {insn:#010x}: extension claimed an instruction it must not handle");
+            }
+            (None, None) => {}
         }
     }
 });

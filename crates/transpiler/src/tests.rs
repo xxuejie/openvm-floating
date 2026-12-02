@@ -558,3 +558,32 @@ fn x0_writes_are_discarded() {
         FpOpcode::FADD_S
     ));
 }
+
+/// rs2 selects the integer type before rm is consulted: fcvt.l.s / fcvt.lu.s
+/// (RV64-only) fall through untouched even with a reserved rounding mode.
+#[test]
+fn fcvt_long_falls_through_regardless_of_rm() {
+    let ext: &dyn TranspilerExtension<F> = &Rv32FTranspilerExtension::new_f();
+    for funct7 in [FCVT_W_S_FUNCT7, FCVT_S_W_FUNCT7] {
+        for rs2 in [0b00010u8, 0b00011, 0b10101] {
+            for rm in [
+                RM_RNE, RM_RTZ, RM_RDN, RM_RUP, RM_RMM, 0b101u8, 0b110, RM_DYN,
+            ] {
+                let insn = enc(RV32_FP_OPCODE, 9, rm, 3, rs2 as u32, funct7);
+                assert!(
+                    ext.process_custom(&[insn]).is_none(),
+                    "fcvt funct7={funct7:#09b} rs2={rs2:#07b} rm={rm:03b} must fall through"
+                );
+            }
+        }
+        // Reserved rm on the supported rs2 values is still an explicit UNIMP.
+        assert!(is_unimp(enc(
+            RV32_FP_OPCODE,
+            9,
+            0b101,
+            3,
+            FCVT_RS2_W as u32,
+            funct7
+        )));
+    }
+}

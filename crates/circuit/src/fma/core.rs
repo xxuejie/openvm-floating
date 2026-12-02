@@ -1933,21 +1933,7 @@ fn zero_finite_columns<F: PrimeField32>(row: &mut FmaCoreCols<F>) {
     row.s_sub = F::ZERO;
     row.ovf_lt_decomp = [F::ZERO];
     row.sub_lt_decomp = [F::ZERO];
-    row.sub_t = F::ZERO;
-    row.sub_deep = F::ZERO;
-    row.sub_deep_lt_decomp = [F::ZERO];
-    row.sub_shrn = ShrnCols::<F, 7>::default();
-    row.sub_lsb = F::ZERO;
-    row.sub_hi7 = F::ZERO;
-    row.sub_st_nc = F::ZERO;
-    row.sub_eff_sticky = F::ZERO;
-    row.sub_lsb_ok = F::ZERO;
-    row.sub_round_up = F::ZERO;
-    row.z0 = F::ZERO;
-    row.z1 = F::ZERO;
-    row.z2 = F::ZERO;
-    row.zc0 = F::ZERO;
-    row.zc1 = F::ZERO;
+    zero_subnormal_columns(row);
 }
 
 /// Fill the product + alignment + sum/diff witness for the finite path.
@@ -2515,6 +2501,10 @@ fn fill_finite_product<F: PrimeField32>(
             row.r_sign_eff.as_canonical_u32(),
             "fma subnormal sign mismatch"
         );
+    } else {
+        // Subnormal-path columns are unused on this row: zero them explicitly
+        // instead of relying on the zero-initialized trace arena.
+        zero_subnormal_columns(row);
     }
 
     if is_exact_zero {
@@ -2522,6 +2512,26 @@ fn fill_finite_product<F: PrimeField32>(
     }
 
     let _ = (a_exp, b_exp, c_exp);
+}
+
+/// Zero the subnormal-result path columns (used when that path is off, so the
+/// witness never relies on the trace arena being zero-initialized).
+fn zero_subnormal_columns<F: PrimeField32>(row: &mut FmaCoreCols<F>) {
+    row.sub_t = F::ZERO;
+    row.sub_deep = F::ZERO;
+    row.sub_deep_lt_decomp = [F::ZERO];
+    row.sub_shrn = ShrnCols::<F, 7>::default();
+    row.sub_lsb = F::ZERO;
+    row.sub_hi7 = F::ZERO;
+    row.sub_st_nc = F::ZERO;
+    row.sub_eff_sticky = F::ZERO;
+    row.sub_lsb_ok = F::ZERO;
+    row.sub_round_up = F::ZERO;
+    row.z0 = F::ZERO;
+    row.z1 = F::ZERO;
+    row.z2 = F::ZERO;
+    row.zc0 = F::ZERO;
+    row.zc1 = F::ZERO;
 }
 
 /// Build a `ShrnCols<7>` witness and register range-checker counts.
@@ -3512,5 +3522,89 @@ mod special_overlap_tests {
                 assert!(g.ok(), "{op:?} {a:08x} {b:08x} {c:08x}: {:?}", g.failures);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod dirty_buffer_tests {
+    use super::*;
+    use crate::test_utils::NumericBuilder;
+    use openvm_circuit::arch::{BasicAdapterInterface, MinimalInstruction, VmCoreAir};
+    use openvm_circuit_primitives::var_range::{
+        SharedVariableRangeCheckerChip, VariableRangeCheckerBus, VariableRangeCheckerChip,
+    };
+    use openvm_stark_sdk::p3_baby_bear::BabyBear;
+    use std::sync::Arc;
+
+    type F = BabyBear;
+    type TestI = BasicAdapterInterface<F, MinimalInstruction<F>, 3, 1, 4, 4>;
+
+    /// Refilling a reused `FmaCoreCols` must not depend on the trace arena
+    /// being zero-initialized: after a subnormal-result row (which populates
+    /// the `sub_*` columns), a normal-result row must zero them itself and
+    /// pass every gate.
+    #[test]
+    fn normal_row_after_subnormal_row_in_the_same_buffer() {
+        let air = FmaCoreAir::new(VariableRangeCheckerBus::new(0, 16), 0);
+        let chip: SharedVariableRangeCheckerChip = Arc::new(VariableRangeCheckerChip::new(
+            VariableRangeCheckerBus::new(0, 16),
+        ));
+        let mut row = FmaCoreCols::<F>::default();
+        // Subnormal result: 2^-100 * 2^-100 = 2^-200.
+        let sub = (0x0D800000u32, 0x0D800000, 0x00000000);
+        fill_fma_witness(
+            &mut row,
+            sub.0,
+            sub.1,
+            sub.2,
+            FmaddOp::Madd,
+            fmadd_result(sub.0, sub.1, sub.2, FmaddOp::Madd),
+            &chip,
+        );
+        assert_eq!(row.s_sub, F::ONE);
+        assert_ne!(
+            row.sub_round_up.as_canonical_u32() + row.sub_t.as_canonical_u32(),
+            0
+        );
+        // Normal result in the same (dirty) buffer: 1 * 1 + 0 = 1.
+        let norm = (1.0f32.to_bits(), 1.0f32.to_bits(), 0.0f32.to_bits());
+        fill_fma_witness(
+            &mut row,
+            norm.0,
+            norm.1,
+            norm.2,
+            FmaddOp::Madd,
+            fmadd_result(norm.0, norm.1, norm.2, FmaddOp::Madd),
+            &chip,
+        );
+        assert_eq!(row.s_sub, F::ZERO);
+        assert_eq!(row.s_norm, F::ONE);
+        for (name, v) in [
+            ("sub_t", row.sub_t),
+            ("sub_deep", row.sub_deep),
+            ("sub_lsb", row.sub_lsb),
+            ("sub_hi7", row.sub_hi7),
+            ("sub_st_nc", row.sub_st_nc),
+            ("sub_eff_sticky", row.sub_eff_sticky),
+            ("sub_lsb_ok", row.sub_lsb_ok),
+            ("sub_round_up", row.sub_round_up),
+            ("z0", row.z0),
+            ("z1", row.z1),
+            ("z2", row.z2),
+            ("zc0", row.zc0),
+            ("zc1", row.zc1),
+        ] {
+            assert_eq!(v, F::ZERO, "{name} not zeroed on a normal row");
+        }
+        assert!(row.sub_shrn.x.iter().all(|v| v.is_zero()));
+        assert!(row.sub_shrn.y.iter().all(|v| v.is_zero()));
+        let mut buf = vec![F::ZERO; FmaCoreCols::<F>::width()];
+        {
+            let dst: &mut FmaCoreCols<F> = buf.as_mut_slice().borrow_mut();
+            *dst = row;
+        }
+        let mut g = NumericBuilder::new(vec![]);
+        VmCoreAir::<NumericBuilder<F>, TestI>::eval(&air, &mut g, &buf, F::ZERO);
+        assert!(g.ok(), "{:?}", g.failures);
     }
 }

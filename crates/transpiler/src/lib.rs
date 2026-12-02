@@ -342,13 +342,15 @@ impl<F: PrimeField32> TranspilerExtension<F> for Rv32FTranspilerExtension {
         // - fcvt.s.w[u]: all five static modes; one opcode per (mode, w/wu)
         // - DYN -> RNE (no FCSR; psABI fixes frm = RNE); reserved encodings -> UNIMP
         if funct7 == FCVT_W_S_FUNCT7 || funct7 == FCVT_S_W_FUNCT7 {
-            let Some(mode) = RoundingMode::from_rm(rm) else {
-                return Some(unimp_rounding_mode(instruction_u32, rm));
-            };
+            // rs2 selects the integer type; anything else (fcvt.l.s / fcvt.lu.s,
+            // RV64-only) is not ours and falls through, whatever its rm.
             let is_wu = match dec_insn.rs2 as u8 {
                 FCVT_RS2_W => false,
                 FCVT_RS2_WU => true,
-                _ => return None, // fcvt.l.* are RV64-only
+                _ => return None,
+            };
+            let Some(mode) = RoundingMode::from_rm(rm) else {
+                return Some(unimp_rounding_mode(instruction_u32, rm));
             };
             let (opcode_out, read_as, write_as) = if funct7 == FCVT_W_S_FUNCT7 {
                 (

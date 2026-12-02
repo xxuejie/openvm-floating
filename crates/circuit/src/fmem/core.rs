@@ -111,6 +111,9 @@ pub struct FmemExecutor<A> {
     /// Guest address-space size bound; the interpreter checks memory pointers
     /// against it before the unchecked `GuestMemory` access, like the preflight.
     pub pointer_max_bits: usize,
+    /// Configured FP register address space (1 = Zfinx, 5 = F extension); the
+    /// interpreter validates the instruction's operand fields against it.
+    pub fp_register_as: u32,
 }
 
 impl<A, F, RA> PreflightExecutor<F, RA> for FmemExecutor<A>
